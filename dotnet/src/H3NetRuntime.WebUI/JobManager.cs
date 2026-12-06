@@ -374,7 +374,8 @@ public sealed class JobManager : IDisposable
         try
         {
             H3GenerateResult result = runtime.Generate(native, progress, onFrame,
-                captureFrames: preview is not null, cancellationToken: job.Cts.Token);
+                captureFrames: preview is not null, cancellationToken: job.Cts.Token,
+                captureFrameStride: every);
             stopwatch.Stop();
             preview?.CompleteAsync().GetAwaiter().GetResult();
             Complete(job, result, stopwatch.Elapsed.TotalMilliseconds);
@@ -383,11 +384,8 @@ public sealed class JobManager : IDisposable
         {
             stopwatch.Stop();
             preview?.CompleteAsync().GetAwaiter().GetResult();
-            // Generation has returned, so no native thread still owns the
-            // buffers. Drop cached decoder/embeddings now instead of leaving
-            // the cancelled job's VRAM held until the next cache clear.
-            try { runtime.ClearCache(); }
-            catch (Exception ex) { _logger.LogDebug(ex, "cache clear after cancel failed"); }
+            // Native h3rt_generate already released transient VAE/conditioning
+            // caches and trimmed the CUDA pool while keeping any resident DiT.
             Finish(job, "cancelled", null);
             TryDelete(job.OutputPath);
         }
@@ -474,19 +472,108 @@ public sealed class JobManager : IDisposable
         return native;
     }
 
-    /// <summary>Accepts either an absolute path or a /files/uploads/... URL.</summary>
-    private string? ResolveUpload(string? value)
+    /// <summary>
+    /// Releases cached weights/embeddings. Refuses to run concurrently with an
+    /// active generation or preload.
+    /// </summary>
+    public string ClearCache()
+    {
+        if (!_engineGate.Wait(0))
+            throw new InvalidOperationException("引擎正在运行，请等当前任务结束后再清理缓存。");
+        try
+        {
+            H3Runtime runtime = _host.Ensure();
+            runtime.ClearCache();
+            return runtime.CacheInfoJson;
+        }
+        finally
+        {
+            _engineGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Switches to another model pack. Serialized with active generations via
+    /// the engine gate so the runtime is never disposed mid-run.
+    /// </summary>
+    public string SelectModel(string modelDir, string? configPath)
+    {
+        if (!_engineGate.Wait(0))
+            throw new InvalidOperationException("请等当前任务结束后再切换模型。");
+        try
+        {
+            _host.Recreate(modelDir, configPath);
+            return _host.ModelDir;
+        }
+        finally
+        {
+            _engineGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Resolves a reference media path. Only files strictly inside
+    /// <see cref="WebUiOptions.UploadDir"/> (or built-in demo assets under
+    /// <c>wwwroot/demo</c>) are accepted; arbitrary local paths, path traversal
+    /// and UNC paths are rejected.
+    /// </summary>
+    internal string? ResolveUpload(string? value)
     {
         if (string.IsNullOrWhiteSpace(value)) return null;
         string trimmed = value.Trim();
-        const string prefix = "/files/uploads/";
-        if (trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        if (trimmed.StartsWith("\\\\", StringComparison.Ordinal) ||
+            trimmed.StartsWith("//", StringComparison.Ordinal))
+            return null;
+
+        string uploadRoot = NormalizeDir(_options.UploadDir);
+        const string uploadPrefix = "/files/uploads/";
+        if (trimmed.StartsWith(uploadPrefix, StringComparison.OrdinalIgnoreCase))
         {
-            string name = Uri.UnescapeDataString(trimmed[prefix.Length..]);
-            string candidate = Path.Combine(_options.UploadDir, name);
-            return File.Exists(candidate) ? candidate : null;
+            string name = Uri.UnescapeDataString(trimmed[uploadPrefix.Length..]);
+            if (name.Contains("..", StringComparison.Ordinal) ||
+                Path.IsPathRooted(name))
+                return null;
+            return ResolveWithin(uploadRoot, name);
         }
-        return File.Exists(trimmed) ? trimmed : null;
+
+        const string demoPrefix = "/demo/";
+        if (trimmed.StartsWith(demoPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            string name = Uri.UnescapeDataString(trimmed[demoPrefix.Length..]);
+            if (name.Contains("..", StringComparison.Ordinal) ||
+                Path.IsPathRooted(name))
+                return null;
+            string demoRoot = NormalizeDir(Path.Combine(AppContext.BaseDirectory, "wwwroot", "demo"));
+            return ResolveWithin(demoRoot, name);
+        }
+
+        // Direct path: only allow if it already resolves strictly inside UploadDir.
+        try
+        {
+            string full = Path.GetFullPath(trimmed);
+            return IsUnder(full, uploadRoot) && File.Exists(full) ? full : null;
+        }
+        catch { return null; }
+    }
+
+    private static string NormalizeDir(string dir)
+    {
+        string full = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return full + Path.DirectorySeparatorChar;
+    }
+
+    private static bool IsUnder(string fullPath, string normalizedRoot) =>
+        fullPath.StartsWith(normalizedRoot,
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+    private static string? ResolveWithin(string normalizedRoot, string relative)
+    {
+        try
+        {
+            string candidate = Path.GetFullPath(Path.Combine(normalizedRoot, relative));
+            return IsUnder(candidate, normalizedRoot) && File.Exists(candidate) ? candidate : null;
+        }
+        catch { return null; }
     }
 
     private void OnProgress(Job job, H3Progress value)
@@ -551,6 +638,7 @@ public sealed class JobManager : IDisposable
         });
         _logger.LogInformation("job {Job} completed in {Seconds:F1}s ({Fps:F2} fps)",
             job.Id, elapsedMs / 1000.0, result.FramesPerSecond);
+        PruneJobs();
     }
 
     private void Finish(Job job, string status, int? statusCode, string? error = null)
@@ -566,6 +654,27 @@ public sealed class JobManager : IDisposable
         }
         if (status == "failed")
             _logger.LogWarning("job {Job} failed: {Error}", job.Id, error);
+        PruneJobs();
+    }
+
+    private const int MaxRetainedJobs = 120;
+
+    private void PruneJobs()
+    {
+        if (_jobs.Count <= MaxRetainedJobs) return;
+        Job[] terminal = _jobs.Values
+            .Where(j => j.Status is "completed" or "failed" or "cancelled")
+            .OrderBy(j => j.FinishedAt ?? j.CreatedAt)
+            .ToArray();
+        int toRemove = _jobs.Count - MaxRetainedJobs;
+        for (int i = 0; i < terminal.Length && toRemove > 0; i++)
+        {
+            if (_jobs.TryRemove(terminal[i].Id, out Job? evicted))
+            {
+                try { evicted.Cts.Dispose(); } catch { }
+                toRemove--;
+            }
+        }
     }
 
     private string? ToUrl(string path)

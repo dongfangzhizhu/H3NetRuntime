@@ -252,7 +252,9 @@ static int cursor_string(gguf_cursor *cursor, char **out) {
     return 1;
 }
 
-static int cursor_skip_value(gguf_cursor *cursor, uint32_t type) {
+static int cursor_skip_value_depth(gguf_cursor *cursor, uint32_t type,
+                                   int depth) {
+    if (depth > 4) return 0;
     if (type == GGUF_STRING) {
         const unsigned char *length_bytes = cursor_take(cursor, 8);
         if (!length_bytes) return 0;
@@ -264,17 +266,23 @@ static int cursor_skip_value(gguf_cursor *cursor, uint32_t type) {
         uint32_t item = read_u32(head);
         uint64_t count = read_u64(head + 4);
         if (item == GGUF_STRING || item == GGUF_ARRAY) {
+            if (count > (1u << 24)) return 0;
             for (uint64_t index = 0; index < count; index++)
-                if (!cursor_skip_value(cursor, item)) return 0;
+                if (!cursor_skip_value_depth(cursor, item, depth + 1)) return 0;
             return 1;
         }
         int size = scalar_size(item);
         if (!size) return 0;
+        if (count > UINT64_MAX / (uint64_t)size) return 0;
         return cursor_skip(cursor, count * (uint64_t)size);
     }
     int size = scalar_size(type);
     if (!size) return 0;
     return cursor_skip(cursor, (uint64_t)size);
+}
+
+static int cursor_skip_value(gguf_cursor *cursor, uint32_t type) {
+    return cursor_skip_value_depth(cursor, type, 0);
 }
 
 /* ------------------------------------------------------------ name mapping */
@@ -399,6 +407,12 @@ h3_gguf *h3_gguf_open(const char *path, char *error, size_t error_size) {
     if (tensor_count == 0 || tensor_count > (1u << 22)) {
         fail(error, error_size, "gguf %s reports %llu tensors", path,
              (unsigned long long)tensor_count);
+        h3_gguf_free(gguf);
+        return NULL;
+    }
+    if (kv_count > (1u << 20)) {
+        fail(error, error_size, "gguf %s reports %llu metadata entries", path,
+             (unsigned long long)kv_count);
         h3_gguf_free(gguf);
         return NULL;
     }

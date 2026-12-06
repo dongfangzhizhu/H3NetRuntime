@@ -14,6 +14,7 @@
 #include "h3rt_links.h"
 #include "cJSON.h"
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -152,9 +153,20 @@ static uint64_t h3rt_seed(const cJSON *object, const char *key,
                           uint64_t fallback) {
     const cJSON *item = h3rt_item(object, key);
     if (!item) return fallback;
-    if (cJSON_IsString(item) && item->valuestring)
-        return strtoull(item->valuestring, NULL, 10);
-    if (cJSON_IsNumber(item) && item->valuedouble >= 0.0)
+    if (cJSON_IsString(item) && item->valuestring) {
+        const char *text = item->valuestring;
+        while (*text == ' ' || *text == '\t') text++;
+        if (!*text || *text == '-') return fallback;
+        char *end = NULL;
+        errno = 0;
+        unsigned long long parsed = strtoull(text, &end, 10);
+        if (errno != 0 || !end || end == text) return fallback;
+        while (*end == ' ' || *end == '\t') end++;
+        if (*end != '\0') return fallback;
+        return (uint64_t)parsed;
+    }
+    if (cJSON_IsNumber(item) && item->valuedouble >= 0.0 &&
+        item->valuedouble < 18446744073709551616.0)
         return (uint64_t)item->valuedouble;
     return fallback;
 }
@@ -1045,6 +1057,7 @@ static int h3rt_compose_pack(const char *base, const cJSON *models,
          * already had for the same slot. */
         if (is_directory && !h3rt_is_directory(slots[i].target)) {
             int is_gguf = h3rt_ends_with_ci(slots[i].target, ".gguf");
+            int is_tokenizer = strstr(slot, "tokenizer") != NULL;
             h3rt_join_path(link, sizeof(link), pack, slot);
             if (!h3rt_make_dirs(link)) {
                 snprintf(error, error_size, "cannot create the '%s' slot",
@@ -1054,7 +1067,9 @@ static int h3rt_compose_pack(const char *base, const cJSON *models,
             }
             char weight[H3RT_PATH_CAPACITY];
             h3rt_join_path(weight, sizeof(weight), link,
-                           is_gguf ? "model.gguf" : "model.safetensors");
+                           is_tokenizer ? "tokenizer.json"
+                           : is_gguf ? "model.gguf"
+                                     : "model.safetensors");
             if (!h3rt_path_exists(weight) &&
                 !h3rt_link_path(weight, slots[i].target, 0, error,
                                 error_size)) {
@@ -1096,12 +1111,12 @@ static int h3rt_compose_pack(const char *base, const cJSON *models,
             continue;
         }
 
+        char trimmed[H3RT_PATH_CAPACITY];
         if (h3rt_slots[i].accepts_parent && is_directory) {
             char nested[H3RT_PATH_CAPACITY];
             h3rt_join_path(nested, sizeof(nested), slots[i].target, "source");
             if (h3rt_is_directory(nested)) {
                 /* Given FL2VA/video_vae, link that whole directory. */
-                char trimmed[H3RT_PATH_CAPACITY];
                 snprintf(trimmed, sizeof(trimmed), "%s", slot);
                 char *cut = strrchr(trimmed, '/');
                 if (cut) *cut = '\0';
@@ -1230,7 +1245,9 @@ int h3rt_create(const char *options_json, h3rt_handle **out_handle,
     pthread_mutex_init(&handle->api_mutex, NULL);
     pthread_mutex_init(&handle->error_mutex, NULL);
     handle->keep_dit = h3rt_bool(options, "keep_dit", 1);
-    handle->cache_enabled = h3rt_bool(options, "cache_enabled", 1);
+    /* Safe default: keep resident video VAE off so 24 GiB cards do not thrash
+     * on consecutive generations when keep_dit is on. */
+    handle->cache_enabled = h3rt_bool(options, "cache_enabled", 0);
 
     h3_config config;
     memset(&config, 0, sizeof(config));
@@ -1514,7 +1531,16 @@ char *h3rt_cache_info(h3rt_handle *handle) {
     if (!handle || !handle->ctx) return NULL;
     h3_cache_info info;
     memset(&info, 0, sizeof(info));
+    char text_cache_dir[H3RT_PATH_CAPACITY];
+    pthread_mutex_lock(&handle->api_mutex);
+    if (!handle->ctx) {
+        pthread_mutex_unlock(&handle->api_mutex);
+        return NULL;
+    }
     h3_cache_get_info(handle->ctx, &info);
+    snprintf(text_cache_dir, sizeof(text_cache_dir), "%s",
+             handle->text_cache_dir);
+    pthread_mutex_unlock(&handle->api_mutex);
     cJSON *json = cJSON_CreateObject();
     if (!json) return NULL;
     cJSON_AddNumberToObject(json, "embedding_entries",
@@ -1524,24 +1550,47 @@ char *h3rt_cache_info(h3rt_handle *handle) {
     cJSON_AddBoolToObject(json, "prepared_dit", info.prepared_dit);
     cJSON_AddBoolToObject(json, "video_decoder", info.video_decoder);
     cJSON_AddNumberToObject(json, "dit_loads", (double)info.dit_loads);
-    cJSON_AddStringToObject(json, "text_cache_dir", handle->text_cache_dir);
+    cJSON_AddStringToObject(json, "text_cache_dir", text_cache_dir);
     return h3rt_json_to_string(json);
 }
 
 int h3rt_cache_clear(h3rt_handle *handle) {
     if (!handle || !handle->ctx) return H3RT_ERR_INVALID_ARGUMENT;
+    pthread_mutex_lock(&handle->api_mutex);
+    if (!handle->ctx) {
+        pthread_mutex_unlock(&handle->api_mutex);
+        return H3RT_ERR_INVALID_ARGUMENT;
+    }
+    if (handle->busy) {
+        pthread_mutex_unlock(&handle->api_mutex);
+        h3rt_set_error(handle, "cannot clear cache while a generation is running");
+        return H3RT_ERR_BUSY;
+    }
     h3_cache_clear(handle->ctx);
+    pthread_mutex_unlock(&handle->api_mutex);
     return H3RT_OK;
 }
 
 int h3rt_set_text_cache_dir(h3rt_handle *handle, const char *dir) {
     if (!handle || !handle->ctx || !dir || !*dir)
         return H3RT_ERR_INVALID_ARGUMENT;
+    pthread_mutex_lock(&handle->api_mutex);
+    if (!handle->ctx) {
+        pthread_mutex_unlock(&handle->api_mutex);
+        return H3RT_ERR_INVALID_ARGUMENT;
+    }
+    if (handle->busy) {
+        pthread_mutex_unlock(&handle->api_mutex);
+        h3rt_set_error(handle, "cannot change text cache dir while busy");
+        return H3RT_ERR_BUSY;
+    }
     if (!h3_set_text_cache_dir(handle->ctx, dir)) {
+        pthread_mutex_unlock(&handle->api_mutex);
         h3rt_set_error(handle, "text cache directory '%s' is not usable", dir);
         return H3RT_ERR_INVALID_ARGUMENT;
     }
     snprintf(handle->text_cache_dir, sizeof(handle->text_cache_dir), "%s", dir);
+    pthread_mutex_unlock(&handle->api_mutex);
     return H3RT_OK;
 }
 
@@ -1685,7 +1734,7 @@ int h3rt_generate(h3rt_handle *handle, const char *request_json,
         return H3RT_ERR_BUSY;
     }
     handle->busy = 1;
-    __atomic_store_n(&handle->cancel, 0, __ATOMIC_SEQ_CST);
+    int pre_cancelled = __atomic_load_n(&handle->cancel, __ATOMIC_SEQ_CST) != 0;
 
     int status = H3RT_OK;
     h3rt_generate_task task;
@@ -1697,10 +1746,16 @@ int h3rt_generate(h3rt_handle *handle, const char *request_json,
     h3_params params;
     h3rt_fill_params(request, handle->keep_dit, &params);
 
+    if (pre_cancelled) {
+        h3rt_set_error(handle, "generation cancelled by the caller");
+        status = H3RT_ERR_CANCELLED;
+    }
+
     h3_reference refs[H3RT_MAX_REFERENCES];
     size_t ref_count = 0;
     char ref_error[256] = "";
-    if (!h3rt_collect_references(request, refs, &ref_count,
+    if (status == H3RT_OK &&
+        !h3rt_collect_references(request, refs, &ref_count,
                                  H3RT_MAX_REFERENCES, ref_error,
                                  sizeof(ref_error))) {
         h3rt_set_error(handle, "%s", ref_error);
@@ -1716,9 +1771,11 @@ int h3rt_generate(h3rt_handle *handle, const char *request_json,
         if (output && *output) {
             snprintf(task.output_path, sizeof(task.output_path), "%s", output);
         } else {
+            unsigned int nonce = (unsigned int)((unsigned long long)(h3rt_now_ms() * 1000.0) ^
+                                                ((unsigned long long)getpid() << 16));
             snprintf(task.output_path, sizeof(task.output_path),
-                     "%s/h3rt-%ld-%llu.mp4", h3_temp_dir(), (long)getpid(),
-                     ++handle->job_sequence);
+                     "%s/h3rt-%ld-%llu-%08x.mp4", h3_temp_dir(), (long)getpid(),
+                     ++handle->job_sequence, nonce);
         }
         params.output_path = task.output_path;
         params.on_progress = h3rt_progress_bridge;
@@ -1729,15 +1786,7 @@ int h3rt_generate(h3rt_handle *handle, const char *request_json,
         if (!h3rt_run_worker(&task)) {
             h3rt_set_error(handle, "cannot start the generation thread");
             status = H3RT_ERR_THREAD;
-        } else if (task.cancelled ||
-                   __atomic_load_n(&handle->cancel, __ATOMIC_SEQ_CST)) {
-            h3rt_set_error(handle, "generation cancelled by the caller");
-            status = H3RT_ERR_CANCELLED;
-        } else if (!task.ok) {
-            h3rt_set_error(handle, "%s", task.error[0] ? task.error :
-                           "generation failed");
-            status = H3RT_ERR_GENERATE;
-        } else {
+        } else if (task.ok) {
             cJSON *result = cJSON_CreateObject();
             if (!result) {
                 h3rt_set_error(handle, "out of memory building the result");
@@ -1767,6 +1816,7 @@ int h3rt_generate(h3rt_handle *handle, const char *request_json,
                 cJSON_AddNumberToObject(result, "bytes",
                                         h3rt_file_size(task.output_path));
                 cJSON_AddBoolToObject(result, "pdd8", params.pdd8);
+                cJSON_AddNumberToObject(result, "effective_steps", params.steps);
                 cJSON_AddBoolToObject(result, "cache_dir_configured",
                                       handle->text_cache_dir[0] != '\0');
                 cJSON *phases = cJSON_AddArrayToObject(result, "phases");
@@ -1786,9 +1836,21 @@ int h3rt_generate(h3rt_handle *handle, const char *request_json,
                     status = H3RT_ERR_OUT_OF_MEMORY;
                 }
             }
+        } else if (task.cancelled ||
+                   __atomic_load_n(&handle->cancel, __ATOMIC_SEQ_CST)) {
+            /* Release transient VAE/conditioning caches and trim the CUDA pool
+             * while preserving any resident DiT (KeepDit). */
+            h3_cache_clear_transient(handle->ctx);
+            h3rt_set_error(handle, "generation cancelled by the caller");
+            status = H3RT_ERR_CANCELLED;
+        } else {
+            h3rt_set_error(handle, "%s", task.error[0] ? task.error :
+                           "generation failed");
+            status = H3RT_ERR_GENERATE;
         }
     }
 
+    __atomic_store_n(&handle->cancel, 0, __ATOMIC_SEQ_CST);
     handle->busy = 0;
     pthread_mutex_unlock(&handle->api_mutex);
     cJSON_Delete(request);

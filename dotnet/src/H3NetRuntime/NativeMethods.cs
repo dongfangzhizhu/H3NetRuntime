@@ -67,8 +67,12 @@ internal static class NativeMethods
             }
         }
 
-        handle = TryPath(Path.Combine(Directory.GetCurrentDirectory(), file));
-        if (handle != nint.Zero) return handle;
+        if (string.Equals(Environment.GetEnvironmentVariable("H3RT_DEV"), "1",
+                          StringComparison.Ordinal))
+        {
+            handle = TryPath(Path.Combine(Directory.GetCurrentDirectory(), file));
+            if (handle != nint.Zero) return handle;
+        }
 
         try
         {

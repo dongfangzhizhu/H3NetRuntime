@@ -56,11 +56,11 @@ public sealed class H3Runtime : IDisposable
 
     /// <summary>JSON device details (name, VRAM, compute capability, arch check).</summary>
     public string DeviceInfoJson =>
-        NativeMethods.TakeString(NativeMethods.DeviceInfo(_handle.DangerousGetHandle())) ?? "{}";
+        UseHandle(h => NativeMethods.TakeString(NativeMethods.DeviceInfo(h)) ?? "{}");
 
     /// <summary>JSON model pack inventory (bytes, files, tensors per component).</summary>
     public string ModelInfoJson =>
-        NativeMethods.TakeString(NativeMethods.ModelInfo(_handle.DangerousGetHandle())) ?? "{}";
+        UseHandle(h => NativeMethods.TakeString(NativeMethods.ModelInfo(h)) ?? "{}");
 
     /// <summary>The pack directory the engine actually resolved and loaded.</summary>
     public string ModelDir
@@ -114,23 +114,23 @@ public sealed class H3Runtime : IDisposable
 
     /// <summary>JSON resident-cache state.</summary>
     public string CacheInfoJson =>
-        NativeMethods.TakeString(NativeMethods.CacheInfo(_handle.DangerousGetHandle())) ?? "{}";
+        UseHandle(h => NativeMethods.TakeString(NativeMethods.CacheInfo(h)) ?? "{}");
 
     /// <summary>Releases cached embeddings / prepared weights.</summary>
-    public void ClearCache() => Check(NativeMethods.CacheClear(Handle));
+    public void ClearCache() => UseHandle(h => Check(h, NativeMethods.CacheClear(h)));
 
     /// <summary>Enables the on-disk prompt embedding cache.</summary>
     public void SetTextCacheDir(string dir)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(dir);
-        Check(NativeMethods.SetTextCacheDir(Handle, dir));
+        UseHandle(h => Check(h, NativeMethods.SetTextCacheDir(h, dir)));
     }
 
     /// <summary>Cooperatively cancels the running generation.</summary>
-    public void Cancel() => Check(NativeMethods.Cancel(Handle));
+    public void Cancel() => UseHandle(h => Check(h, NativeMethods.Cancel(h)));
 
     /// <summary>Whether cancellation has been requested.</summary>
-    public bool IsCancelled => NativeMethods.IsCancelled(Handle) != 0;
+    public bool IsCancelled => UseHandle(h => NativeMethods.IsCancelled(h) != 0);
 
     /// <summary>
     /// Warms the denoiser so the first user-visible generation does not pay
@@ -139,23 +139,25 @@ public sealed class H3Runtime : IDisposable
     /// </summary>
     public void Preload(H3GenerateRequest? request = null)
     {
-        ObjectDisposedException.ThrowIf(_disposed != 0, this);
         var probe = request ?? new H3GenerateRequest();
-        nint errorBuffer = Marshal.AllocHGlobal(1024);
-        try
+        UseHandle(h =>
         {
-            Marshal.WriteByte(errorBuffer, 0, 0);
-            int status = NativeMethods.Preload(Handle, probe.ToJson(), errorBuffer, 1024);
-            if (status != 0)
+            nint errorBuffer = Marshal.AllocHGlobal(1024);
+            try
             {
-                string message = Marshal.PtrToStringUTF8(errorBuffer) ?? "preload failed";
-                throw new H3RuntimeException((H3Status)status, message);
+                Marshal.WriteByte(errorBuffer, 0, 0);
+                int status = NativeMethods.Preload(h, probe.ToJson(), errorBuffer, 1024);
+                if (status != 0)
+                {
+                    string message = Marshal.PtrToStringUTF8(errorBuffer) ?? "preload failed";
+                    throw new H3RuntimeException((H3Status)status, message);
+                }
             }
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(errorBuffer);
-        }
+            finally
+            {
+                Marshal.FreeHGlobal(errorBuffer);
+            }
+        });
     }
 
     /// <summary>Runs <see cref="Preload"/> on a dedicated thread.</summary>
@@ -174,17 +176,21 @@ public sealed class H3Runtime : IDisposable
     /// <param name="onFrame">Optional per-frame callback (called on a native thread).</param>
     /// <param name="captureFrames">Copy RGB pixels into <see cref="H3Frame.Pixels"/>.</param>
     /// <param name="cancellationToken">Cancels at the next engine callback.</param>
+    /// <param name="captureFrameStride">Copy pixels only every Nth frame (and the last frame).</param>
     public H3GenerateResult Generate(
         H3GenerateRequest request,
         IProgress<H3Progress>? progress = null,
         Action<H3Frame>? onFrame = null,
         bool captureFrames = false,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        int captureFrameStride = 1)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         ArgumentNullException.ThrowIfNull(request);
         if (string.IsNullOrWhiteSpace(request.Prompt))
             throw new ArgumentException("Prompt is required.", nameof(request));
+        int stride = Math.Max(1, captureFrameStride);
+        int seenFrames = 0;
 
         NativeMethods.ProgressCallback progressCallback = (phasePtr, completed, total, _) =>
         {
@@ -206,8 +212,11 @@ public sealed class H3Runtime : IDisposable
                 if (cancellationToken.IsCancellationRequested) return 1;
                 if (onFrame is null) return 0;
                 var native = Marshal.PtrToStructure<NativeMethods.NativeFrame>(framePtr);
+                int count = Interlocked.Increment(ref seenFrames);
+                bool isLast = native.FrameCount > 0 && native.FrameIndex >= native.FrameCount - 1;
+                bool wantPixels = captureFrames && (count % stride == 0 || isLast);
                 byte[] pixels = Array.Empty<byte>();
-                if (captureFrames && native.Rgb != nint.Zero &&
+                if (wantPixels && native.Rgb != nint.Zero &&
                     native.Stride > 0 && native.Height > 0)
                 {
                     pixels = new byte[checked(native.Stride * native.Height)];
@@ -289,19 +298,28 @@ public sealed class H3Runtime : IDisposable
             TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach,
             TaskScheduler.Default);
 
-    private nint Handle
+    private T UseHandle<T>(Func<nint, T> action)
     {
-        get
-        {
-            ObjectDisposedException.ThrowIf(_disposed != 0, this);
-            return _handle.DangerousGetHandle();
-        }
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        bool addRef = false;
+        _handle.DangerousAddRef(ref addRef);
+        try { return action(_handle.DangerousGetHandle()); }
+        finally { if (addRef) _handle.DangerousRelease(); }
     }
 
-    private void Check(int status)
+    private void UseHandle(Action<nint> action)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        bool addRef = false;
+        _handle.DangerousAddRef(ref addRef);
+        try { action(_handle.DangerousGetHandle()); }
+        finally { if (addRef) _handle.DangerousRelease(); }
+    }
+
+    private static void Check(nint handle, int status)
     {
         if (status == 0) return;
-        string message = NativeMethods.ReadString(NativeMethods.LastError(Handle));
+        string message = NativeMethods.ReadString(NativeMethods.LastError(handle));
         if (string.IsNullOrEmpty(message))
             message = NativeMethods.ReadString(NativeMethods.StatusText(status));
         throw new H3RuntimeException((H3Status)status, message);

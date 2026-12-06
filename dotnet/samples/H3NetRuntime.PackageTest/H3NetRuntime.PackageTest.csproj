@@ -13,7 +13,7 @@
     <!-- Deliberately references the published NuGet package, not the sibling
          project, so this program also verifies the native assets shipped in
          runtimes/<rid>/native/ by H3NetRuntime 1.0.0. -->
-    <PackageReference Include="H3NetRuntime" Version="1.0.0" />
+    <PackageReference Include="H3NetRuntime" Version="1.2.0" />
   </ItemGroup>
 
 </Project>

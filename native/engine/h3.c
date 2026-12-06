@@ -41,7 +41,7 @@
     "minimax_h3_fl2va_pdd_8step_lora_bf16.safetensors"
 #endif
 
-static char h3_global_error[512];
+static __thread char h3_global_error[512];
 
 static int h3_env_on(const char *name) {
     const char *value = getenv(name);
@@ -140,6 +140,16 @@ static void h3_conditioning_cache_clear(h3_ctx *ctx) {
     ctx->conditioning_present = 0;
 }
 
+void h3_cache_clear_transient(h3_ctx *ctx) {
+    if (!ctx) return;
+    h3_conditioning_cache_clear(ctx);
+    h3_video_vae_decoder_free(ctx->video_decoder);
+    ctx->video_decoder = NULL;
+    free(ctx->video_decoder_key);
+    ctx->video_decoder_key = NULL;
+    h3_gpu_pool_trim(0);
+}
+
 void h3_cache_clear(h3_ctx *ctx) {
     if (!ctx) return;
     h3_conditioning_cache_clear(ctx);
@@ -153,6 +163,7 @@ void h3_cache_clear(h3_ctx *ctx) {
     ctx->video_decoder = NULL;
     free(ctx->video_decoder_key);
     ctx->video_decoder_key = NULL;
+    h3_gpu_pool_trim(0);
 }
 
 void h3_cache_set_enabled(h3_ctx *ctx, int enabled) {
@@ -1436,8 +1447,36 @@ static int h3_hyperflow_schedule(const h3_hyperflow_probe_result *probe,
     return h3_hyperflow_schedule_build(steps, sigmas);
 }
 
+typedef struct {
+    const char *name;
+    int had_value;
+    char previous[512];
+} h3_env_guard;
+
+static void h3_env_guard_set(h3_env_guard *guard, const char *name,
+                             const char *value) {
+    guard->name = name;
+    const char *existing = getenv(name);
+    if (existing) {
+        guard->had_value = 1;
+        snprintf(guard->previous, sizeof(guard->previous), "%s", existing);
+    } else {
+        guard->had_value = 0;
+        guard->previous[0] = '\0';
+    }
+    if (value) setenv(name, value, 1);
+    else unsetenv(name);
+}
+
+static void h3_env_guard_restore(const h3_env_guard *guard) {
+    if (!guard || !guard->name) return;
+    if (guard->had_value) setenv(guard->name, guard->previous, 1);
+    else unsetenv(guard->name);
+}
+
 int h3_dit_preload(h3_ctx *ctx, const h3_params *params,
                    char *error, size_t error_size) {
+    h3_env_guard lora_guard = {NULL, 0, ""};
     char detail[512];
     detail[0] = '\0';
     if (!ctx || !params) {
@@ -1459,10 +1498,11 @@ int h3_dit_preload(h3_ctx *ctx, const h3_params *params,
     /* The LoRA path is part of the weight identity, so it is resolved
      * before the key is built. */
     if (params->pdd8 && !h3_env_on("H3_LORA"))
-        setenv("H3_LORA", h3_pdd_lora_default(ctx), 1);
+        h3_env_guard_set(&lora_guard, "H3_LORA", h3_pdd_lora_default(ctx));
     char *weight_key = h3_dit_weight_key(ctx, params, 0, params->width,
                                          params->height);
     if (!weight_key) {
+        h3_env_guard_restore(&lora_guard);
         if (error && error_size) snprintf(error, error_size,
                                           "cannot build the DiT weight key");
         return 0;
@@ -1470,6 +1510,7 @@ int h3_dit_preload(h3_ctx *ctx, const h3_params *params,
     if (ctx->dit && ctx->dit_weight_key &&
         !strcmp(ctx->dit_weight_key, weight_key)) {
         free(weight_key);
+        h3_env_guard_restore(&lora_guard);
         return 1;
     }
     if (ctx->dit) {
@@ -1528,6 +1569,7 @@ int h3_dit_preload(h3_ctx *ctx, const h3_params *params,
     free(text.values);
     h3_layout_free(&layout);
     free(dit_path);
+    h3_env_guard_restore(&lora_guard);
     if (!dit) {
         free(weight_key);
         if (error && error_size)
@@ -1552,6 +1594,9 @@ int h3_dit_preload(h3_ctx *ctx, const h3_params *params,
 
 h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
                        const h3_params *params) {
+    h3_env_guard sol_attn_guard = {NULL, 0, ""};
+    h3_env_guard fbc_guard = {NULL, 0, ""};
+    h3_env_guard lora_guard = {NULL, 0, ""};
     if (!ctx) return NULL;
     ctx->error[0] = '\0';
     if (!prompt || !*prompt) {
@@ -1581,14 +1626,14 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
             "horizontal video tokens; fox-fast vs off is ~17.8 dB PSNR / "
             "0.72 SSIM (luma ~16 dB). See README.\n");
     if (params->sol_attn) {
-        setenv("H3_SOL_ATTN", "1", 1);
+        h3_env_guard_set(&sol_attn_guard, "H3_SOL_ATTN", "1");
         fprintf(stderr,
             "h3: --sol-attn is on: long-sequence SDPA keeps important KV "
             "tiles and approximates the rest (not bit-identical). fox-fast "
             "vs off is ~17.6 dB PSNR / 0.71 SSIM — same class as "
             "--token-reduction, not KEEP. Tune H3_SOL_ATTN_TAU (default 0.5).\n");
     }
-    if (params->fbc) setenv("H3_FBC", "1", 1);
+    if (params->fbc) h3_env_guard_set(&fbc_guard, "H3_FBC", "1");
     /* Lifecycle ownership: a resident service keeps the denoiser and pays for
      * the VAEs on top; everything else releases the DiT before decoding. */
     int keep_dit = params->keep_dit || h3_env_on("H3_KEEP_DIT");
@@ -1711,7 +1756,7 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
      * so the reload never stacks on top of the old weights. The LoRA path is
      * resolved first because it is part of the weight identity. */
     if (params->pdd8 && !h3_env_on("H3_LORA"))
-        setenv("H3_LORA", h3_pdd_lora_default(ctx), 1);
+        h3_env_guard_set(&lora_guard, "H3_LORA", h3_pdd_lora_default(ctx));
     char *dit_weight_key = h3_dit_weight_key(ctx, params, ref2va,
                                              render_width, render_height);
     if (ctx->dit && ctx->dit_weight_key &&
@@ -2609,6 +2654,10 @@ cleanup:
     h3_layout_free(&layout);
     if (!dit_is_cached) h3_dit_free(dit);
     if (!decoder_is_cached) h3_video_vae_decoder_free(preview_decoder);
+    h3_env_guard_restore(&lora_guard);
+    h3_env_guard_restore(&fbc_guard);
+    h3_env_guard_restore(&sol_attn_guard);
+    if (!keep_dit) h3_gpu_pool_trim(0);
     free(video); free(audio); free(rgb8);
     h3_video_frames_free(&frames);
     h3_audio_waveform_free(&waveform);

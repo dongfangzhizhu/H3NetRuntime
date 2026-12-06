@@ -361,6 +361,89 @@ static void cleanup(vae_context *vae) {
     memset(vae, 0, sizeof(*vae));
 }
 
+/* Direct I8 + scale upload for INT8 VAE linears: avoids the CPU I8->F32
+ * dequantisation, 4x larger PCIe upload, and GPU F32->I8 re-quantisation
+ * round-trip when the checkpoint already stores per-row INT8 codes. Opt out
+ * with H3_VAE_NO_DIRECT_I8=1. */
+static int try_load_direct_i8(vae_context *vae, const char *name,
+                              uint64_t rows, uint64_t cols,
+                              h3_gpu_tensor **weight_out,
+                              h3_gpu_tensor **scales_out,
+                              char *error, size_t error_size) {
+    if (getenv("H3_VAE_NO_DIRECT_I8")) return 0;
+    char alias[192];
+    const char *resolved = resolve_vae_name(vae->weights, name, alias, sizeof(alias));
+    const h3_st_header *header = NULL;
+    const h3_st_tensor *tensor = h3_weight_find(vae->weights, resolved, &header);
+    if (!tensor || tensor->dtype != H3_DTYPE_I8) return 0;
+    h3_gpu_tensor *rotated = h3_weight_load_i8_convrot(
+        vae->weights, vae->gpu, resolved, rows, cols, scales_out,
+        error, error_size);
+    if (!rotated) return -1;
+    if (rows > UINT32_MAX || cols > UINT32_MAX) {
+        h3_gpu_tensor_free(rotated);
+        h3_gpu_tensor_free(*scales_out);
+        *scales_out = NULL;
+        fail(error, error_size, "INT8 VAE weight %s is too large", resolved);
+        return -1;
+    }
+    *weight_out = h3_gpu_tensor_new_i8(vae->gpu, (size_t)rows * (size_t)cols);
+    h3_gpu_tensor *unrotated_scales = h3_gpu_tensor_new_f32(vae->gpu, (size_t)rows);
+    if (!*weight_out || !unrotated_scales ||
+        !h3_gpu_convrot_unrotate_i8(vae->gpu, *weight_out, unrotated_scales,
+                                    rotated, *scales_out,
+                                    (uint32_t)rows, (uint32_t)cols)) {
+        fail(error, error_size, "cannot unrotate INT8 VAE weight %s: %s",
+             resolved, h3_gpu_error(vae->gpu));
+        h3_gpu_tensor_free(rotated);
+        h3_gpu_tensor_free(*scales_out);
+        h3_gpu_tensor_free(*weight_out);
+        h3_gpu_tensor_free(unrotated_scales);
+        *weight_out = NULL;
+        *scales_out = NULL;
+        return -1;
+    }
+    h3_gpu_tensor_free(rotated);
+    h3_gpu_tensor_free(*scales_out);
+    *scales_out = unrotated_scales;
+    return 1;
+}
+
+static int load_block_linear(vae_context *vae, const char *prefix,
+                             const char *suffix, uint64_t rows, uint64_t cols,
+                             h3_gpu_tensor **f32_out,
+                             h3_gpu_tensor **i8_out,
+                             h3_gpu_tensor **scales_out,
+                             char *error, size_t error_size) {
+    char name[192];
+    snprintf(name, sizeof(name), "%s%s", prefix, suffix);
+    if (vae->int8_vae) {
+        int direct = try_load_direct_i8(vae, name, rows, cols,
+                                        i8_out, scales_out, error, error_size);
+        if (direct > 0) return 1;
+        if (direct < 0) return 0;
+    }
+    *f32_out = f2(vae, name, rows, cols, error, error_size);
+    if (!*f32_out) return 0;
+    if (!vae->int8_vae) return 1;
+    *i8_out = h3_gpu_tensor_new_i8(vae->gpu, (size_t)rows * (size_t)cols);
+    *scales_out = h3_gpu_tensor_new_f32(vae->gpu, (size_t)rows);
+    if (!*i8_out || !*scales_out) {
+        fail(error, error_size, "cannot allocate video VAE INT8 weights: %s",
+             h3_gpu_error(vae->gpu));
+        return 0;
+    }
+    if (!h3_gpu_quantize_weight_f32_int8(vae->gpu, *i8_out, *scales_out,
+                                         *f32_out, (uint32_t)rows,
+                                         (uint32_t)cols)) {
+        fail(error, error_size, "cannot quantize video VAE INT8 weights: %s",
+             h3_gpu_error(vae->gpu));
+        return 0;
+    }
+    free_tensor(f32_out);
+    return 1;
+}
+
 static int load_block(vae_context *vae, int index, char *error,
                       size_t error_size) {
     vae_block *block = &vae->blocks[index];
@@ -371,61 +454,27 @@ static int load_block(vae_context *vae, int index, char *error,
     block->field = f1(vae, name, width, error, error_size);                     \
     if (!block->field) return 0;                                                \
 } while (0)
-#define F2(field, suffix, rows, columns) do {                                   \
-    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                    \
-    block->field = f2(vae, name, rows, columns, error, error_size);             \
-    if (!block->field) return 0;                                                \
-} while (0)
     F1(norm1, "norm1.weight", HIDDEN);
-    F2(qkv_w, "attn.to_qkv.weight", INNER * 3, HIDDEN);
+    if (!load_block_linear(vae, prefix, "attn.to_qkv.weight", INNER * 3, HIDDEN,
+                           &block->qkv_w, &block->qkv_int8, &block->qkv_scales,
+                           error, error_size)) return 0;
     F1(qkv_b, "attn.to_qkv.bias", INNER * 3);
-    F2(out_w, "attn.to_out.weight", HIDDEN, INNER);
+    if (!load_block_linear(vae, prefix, "attn.to_out.weight", HIDDEN, INNER,
+                           &block->out_w, &block->out_int8, &block->out_scales,
+                           error, error_size)) return 0;
     F1(out_b, "attn.to_out.bias", HIDDEN);
     F1(scale1, "scale1", HIDDEN);
     F1(norm2, "norm2.weight", HIDDEN);
-    F2(w1, "ff.w1.weight", FFN * 2, HIDDEN);
+    if (!load_block_linear(vae, prefix, "ff.w1.weight", FFN * 2, HIDDEN,
+                           &block->w1, &block->w1_int8, &block->w1_scales,
+                           error, error_size)) return 0;
     F1(w1_b, "ff.w1.bias", FFN * 2);
-    F2(w2, "ff.w2.weight", HIDDEN, FFN);
+    if (!load_block_linear(vae, prefix, "ff.w2.weight", HIDDEN, FFN,
+                           &block->w2, &block->w2_int8, &block->w2_scales,
+                           error, error_size)) return 0;
     F1(w2_b, "ff.w2.bias", HIDDEN);
     F1(scale2, "scale2", HIDDEN);
 #undef F1
-#undef F2
-    if (!vae->int8_vae) return 1;
-    block->qkv_int8 = h3_gpu_tensor_new_i8(vae->gpu, (size_t)INNER * 3 * HIDDEN);
-    block->qkv_scales = h3_gpu_tensor_new_f32(vae->gpu, INNER * 3);
-    block->out_int8 = h3_gpu_tensor_new_i8(vae->gpu, (size_t)HIDDEN * INNER);
-    block->out_scales = h3_gpu_tensor_new_f32(vae->gpu, HIDDEN);
-    block->w1_int8 = h3_gpu_tensor_new_i8(vae->gpu, (size_t)FFN * 2 * HIDDEN);
-    block->w1_scales = h3_gpu_tensor_new_f32(vae->gpu, FFN * 2);
-    block->w2_int8 = h3_gpu_tensor_new_i8(vae->gpu, (size_t)HIDDEN * FFN);
-    block->w2_scales = h3_gpu_tensor_new_f32(vae->gpu, HIDDEN);
-    if (!block->qkv_int8 || !block->qkv_scales || !block->out_int8 ||
-        !block->out_scales || !block->w1_int8 || !block->w1_scales ||
-        !block->w2_int8 || !block->w2_scales) {
-        fail(error, error_size, "cannot allocate video VAE INT8 weights: %s",
-             h3_gpu_error(vae->gpu));
-        return 0;
-    }
-    if (!h3_gpu_quantize_weight_f32_int8(vae->gpu, block->qkv_int8,
-                                         block->qkv_scales, block->qkv_w,
-                                         INNER * 3, HIDDEN) ||
-        !h3_gpu_quantize_weight_f32_int8(vae->gpu, block->out_int8,
-                                         block->out_scales, block->out_w,
-                                         HIDDEN, INNER) ||
-        !h3_gpu_quantize_weight_f32_int8(vae->gpu, block->w1_int8,
-                                         block->w1_scales, block->w1,
-                                         FFN * 2, HIDDEN) ||
-        !h3_gpu_quantize_weight_f32_int8(vae->gpu, block->w2_int8,
-                                         block->w2_scales, block->w2,
-                                         HIDDEN, FFN)) {
-        fail(error, error_size, "cannot quantize video VAE INT8 weights: %s",
-             h3_gpu_error(vae->gpu));
-        return 0;
-    }
-    free_tensor(&block->qkv_w);
-    free_tensor(&block->out_w);
-    free_tensor(&block->w1);
-    free_tensor(&block->w2);
     return 1;
 }
 

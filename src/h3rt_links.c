@@ -46,22 +46,39 @@ int h3rt_make_dirs(const char *path) {
     return h3rt_is_directory(path);
 }
 
+#if defined(_WIN32)
+static wchar_t *h3rt_wide(const char *utf8);
+#endif
+
 int h3rt_path_exists(const char *path) {
     if (!path || !*path) return 0;
-    struct stat info;
-    if (stat(path, &info) == 0) return 1;
 #if defined(_WIN32)
-    /* A junction whose target is gone still stats as missing; the entry itself
-     * is what the caller asked about. */
+    wchar_t *wide = h3rt_wide(path);
+    if (wide) {
+        DWORD attributes = GetFileAttributesW(wide);
+        free(wide);
+        return attributes != INVALID_FILE_ATTRIBUTES;
+    }
     DWORD attributes = GetFileAttributesA(path);
     return attributes != INVALID_FILE_ATTRIBUTES;
 #else
+    struct stat info;
+    if (stat(path, &info) == 0) return 1;
     return lstat(path, &info) == 0;
 #endif
 }
 
 int h3rt_is_directory(const char *path) {
     if (!path || !*path) return 0;
+#if defined(_WIN32)
+    wchar_t *wide = h3rt_wide(path);
+    if (wide) {
+        DWORD attributes = GetFileAttributesW(wide);
+        free(wide);
+        return attributes != INVALID_FILE_ATTRIBUTES &&
+               (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+#endif
     struct stat info;
     if (stat(path, &info) != 0) return 0;
 #if defined(_WIN32)
@@ -187,12 +204,26 @@ static int h3rt_create_directory_link(const wchar_t *link, const wchar_t *target
 static int h3rt_create_file_link(const wchar_t *link, const wchar_t *target,
                                  char *error, size_t error_size) {
     /* A hard link is free and indistinguishable from the original, but it
-     * cannot cross a volume; a 1.3 GiB PDD adaptor copy is the last resort. */
+     * cannot cross a volume. Fall back to a symlink; only copy large files
+     * when explicitly allowed (H3RT_ALLOW_COPY=1) or when the file is small
+     * (<= 64 MiB, e.g. config/tokenizer sidecars). */
     if (CreateHardLinkW(link, target, NULL)) return 1;
     if (CreateSymbolicLinkW(link, target, 0x2u)) return 1;
-    if (CopyFileW(target, link, FALSE)) return 1;
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    int small_file = 0;
+    if (GetFileAttributesExW(target, GetFileExInfoStandard, &data)) {
+        unsigned long long size =
+            ((unsigned long long)data.nFileSizeHigh << 32) | data.nFileSizeLow;
+        if (size <= (64ull << 20)) small_file = 1;
+    }
+    const char *allow_copy = getenv("H3RT_ALLOW_COPY");
+    int copy_ok = small_file ||
+                  (allow_copy && *allow_copy && strcmp(allow_copy, "0") != 0);
+    if (copy_ok && CopyFileW(target, link, FALSE)) return 1;
     snprintf(error, error_size,
-             "cannot link '%ls' (hard link, symlink and copy all failed)",
+             "cannot link '%ls' without copying a large checkpoint "
+             "(put pack_cache_dir on the same volume as the weights, enable "
+             "Windows Developer Mode for symlinks, or set H3RT_ALLOW_COPY=1)",
              target);
     return 0;
 }
@@ -212,7 +243,13 @@ int h3rt_link_path(const char *link_path, const char *target, int is_directory,
     if (h3rt_path_exists(link_path)) h3rt_remove_link(link_path);
 
     char parent[1024];
-    snprintf(parent, sizeof(parent), "%s", link_path);
+    int parent_len = snprintf(parent, sizeof(parent), "%s", link_path);
+    if (parent_len < 0 || (size_t)parent_len >= sizeof(parent)) {
+        free(link);
+        free(source);
+        snprintf(error, error_size, "link path exceeds %zu bytes", sizeof(parent));
+        return 0;
+    }
     char *cut = strrchr(parent, '/');
     char *cut2 = strrchr(parent, '\\');
     if (cut2 && (!cut || cut2 > cut)) cut = cut2;
@@ -254,7 +291,11 @@ int h3rt_link_path(const char *link_path, const char *target, int is_directory,
     if (error && error_size) error[0] = '\0';
     (void)is_directory; /* a symlink is a symlink either way */
     char parent[1024];
-    snprintf(parent, sizeof(parent), "%s", link_path);
+    int parent_len = snprintf(parent, sizeof(parent), "%s", link_path);
+    if (parent_len < 0 || (size_t)parent_len >= sizeof(parent)) {
+        snprintf(error, error_size, "link path exceeds %zu bytes", sizeof(parent));
+        return 0;
+    }
     char *cut = strrchr(parent, '/');
     if (cut) {
         *cut = '\0';

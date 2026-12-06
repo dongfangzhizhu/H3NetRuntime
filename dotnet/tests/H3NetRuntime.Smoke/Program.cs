@@ -42,6 +42,24 @@ using (JsonDocument doc = JsonDocument.Parse(buildInfo))
           "engine snapshot version");
 }
 
+// Regression tests for 64-bit seeds (I-01) and safe defaults (I-02).
+{
+    var opts = new H3RuntimeOptions();
+    Check(!opts.CacheEnabled && opts.KeepDit && opts.VaePath == "fast",
+          "safe residency defaults: KeepDit=true, CacheEnabled=false, VaePath=fast");
+
+    ulong[] bigSeeds = { 1_000_000_000_000_000UL, (1UL << 53) + 1UL, ulong.MaxValue };
+    foreach (ulong s in bigSeeds)
+    {
+        string cjsonStyle = $"{{\"status\":\"ok\",\"seed\":1e+15,\"seed_string\":\"{s}\",\"effective_steps\":6}}";
+        var parsed = System.Text.Json.JsonSerializer.Deserialize<H3GenerateResult>(cjsonStyle);
+        Check(parsed is not null && parsed.SeedString == s.ToString(),
+              $"scientific-notation JSON seed deserializes cleanly ({s})");
+        Check(parsed is not null && parsed.EffectiveSteps == 6,
+              $"effective_steps parsed ({s})");
+    }
+}
+
 // The managed wrapper always emits valid JSON, so exercise the native error
 // path through a missing model pack instead. The C smoke test covers the raw
 // parser (h3rt_create with malformed JSON returns H3RT_ERR_INVALID_JSON).

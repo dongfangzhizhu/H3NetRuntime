@@ -2606,9 +2606,22 @@ static int run_block(h3_dit *dit, unsigned index, int step,
         }
         qkv_weight = dit->lr_scratch_wide;
     }
+    /* Opt-in only: on the INT8 ConvRot packs the fused rotate+quant kernel
+     * measured ~28.7 dB against the unfused reference on a 512x512/22f t2v
+     * clip, while saving <0.5 s of a ~240 s cold generation. Quality wins. */
+    const char *fused_opt_in = getenv("H3_ENABLE_FUSED_CONVROT");
+    int fused_convrot = convrot && !getenv("H3_DISABLE_FUSED_CONVROT") &&
+                        fused_opt_in && strcmp(fused_opt_in, "0") != 0;
     if (block_int8_qkv) {
         const h3_gpu_tensor *qkv_input = dit->mod_attention;
-        if (convrot) {
+        int qkv_input_quantized = convrot ? 0 : attention_input_quantized;
+        if (fused_convrot) {
+            OP(h3_gpu_convrot_rotate_int8(dit->gpu, dit->int8_activation,
+                                          dit->int8_activation_scales,
+                                          dit->mod_attention, rows, HIDDEN),
+               "DiT fused ConvRot QKV rotate+quant");
+            qkv_input_quantized = 1;
+        } else if (convrot) {
             OP(h3_gpu_convrot_rotate_bf16(dit->gpu, convrot_scratch,
                                           dit->mod_attention, rows, HIDDEN),
                "DiT ConvRot QKV activation rotation");
@@ -2620,7 +2633,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
             qkv_input, weight->qkv_int8, weight->qkv_scales,
             weight->q_norm, weight->k_norm, rope_cos, rope_sin,
             rows, HIDDEN, HEADS, HEAD_DIM, ROPE_HALF, 1e-5f,
-            convrot ? 0 : attention_input_quantized,
+            qkv_input_quantized,
             dit->use_slower_unfused_qkv_rope,
             dit->use_slower_scalar_qkv_rms,
             dit->use_slower_uncached_int8_scales),
@@ -2708,7 +2721,18 @@ static int run_block(h3_dit *dit, unsigned index, int step,
                 weight->out_int8, weight->out_scales, rows, HEADS, HEAD_DIM,
                 HIDDEN, defer_attention_output),
                "DiT head-major int8 attention output");
-        else {
+        else if (fused_convrot) {
+            OP(h3_gpu_convrot_rotate_int8(dit->gpu, dit->int8_activation,
+                                          dit->int8_activation_scales,
+                                          dit->attention_heads, rows, INNER),
+               "DiT fused ConvRot attention-output rotate+quant");
+            OP(h3_gpu_linear_int8_prequant_bf16(
+                dit->gpu, dit->attention_output, dit->int8_activation,
+                dit->int8_activation_scales,
+                weight->out_int8, weight->out_scales, rows, INNER, HIDDEN,
+                dit->use_slower_uncached_int8_scales, defer_attention_output),
+               "DiT int8 attention output");
+        } else {
             const h3_gpu_tensor *out_input = dit->attention_heads;
             if (convrot) {
                 OP(h3_gpu_convrot_rotate_bf16(dit->gpu, convrot_scratch,
@@ -2774,49 +2798,79 @@ static int run_block(h3_dit *dit, unsigned index, int step,
         }
     }
     if (convrot && block_int8_mlp) {
-        /* The fused MLP produces fc2's input (the SwiGLU activation) inside the
-         * kernel, so the rotation cannot be applied there. Two INT8 GEMMs around
-         * an explicit SwiGLU is the same math. */
-        OP(h3_gpu_convrot_rotate_bf16(dit->gpu, convrot_scratch, dit->mod_mlp,
-                                      rows, HIDDEN),
-           "DiT ConvRot MLP-input rotation");
-        OP(h3_gpu_linear_int8_bf16(
-            dit->gpu, dit->fc1, dit->int8_activation,
-            dit->int8_activation_scales, convrot_scratch,
-            weight->fc1_int8, weight->fc1_scales, rows, HIDDEN, FFN * 2,
-            dit->use_slower_uncached_int8_scales, 0),
-           "DiT int8 MLP input");
-        OP(h3_gpu_swiglu_bf16(dit->gpu, dit->activated, dit->fc1, rows, FFN),
-           "DiT SwiGLU");
-        OP(h3_gpu_convrot_rotate_bf16(dit->gpu, convrot_scratch, dit->activated,
-                                      rows, FFN),
-           "DiT ConvRot MLP-output rotation");
-        OP(h3_gpu_linear_int8_bf16(
-            dit->gpu, mlp_output, dit->int8_activation,
-            dit->int8_activation_scales, convrot_scratch,
-            weight->fc2_int8, weight->fc2_scales, rows, FFN, HIDDEN,
-            dit->use_slower_uncached_int8_scales, 0),
-           "DiT int8 MLP output");
-    } else if (dit->int8_mlp && (weight->fc1_int8 || weight->fc2_int8)) {
-        /* HyperFlow Flash leaves two blocks with one half of the MLP quantized
-         * and the other factorized (block 2 has an INT8 fc2, block 46 an INT8
-         * fc1), so neither fused kernel fits.  Each projection keeps its own
-         * precision, and only the INT8 half needs the ConvRot activation
-         * rotation: the factorized BF16 factors are stored unrotated. */
-        if (weight->fc1_int8) {
-            const h3_gpu_tensor *fc1_input = dit->mod_mlp;
-            if (convrot) {
-                OP(h3_gpu_convrot_rotate_bf16(dit->gpu, convrot_scratch,
-                                              dit->mod_mlp, rows, HIDDEN),
-                   "DiT ConvRot MLP-input rotation");
-                fc1_input = convrot_scratch;
-            }
-            OP(h3_gpu_linear_int8_bf16(
+        if (fused_convrot) {
+            OP(h3_gpu_convrot_rotate_int8(dit->gpu, dit->int8_activation,
+                                          dit->int8_activation_scales,
+                                          dit->mod_mlp, rows, HIDDEN),
+               "DiT fused ConvRot MLP-input rotate+quant");
+            OP(h3_gpu_linear_int8_prequant_bf16(
                 dit->gpu, dit->fc1, dit->int8_activation,
-                dit->int8_activation_scales, fc1_input,
+                dit->int8_activation_scales,
                 weight->fc1_int8, weight->fc1_scales, rows, HIDDEN, FFN * 2,
                 dit->use_slower_uncached_int8_scales, 0),
                "DiT int8 MLP input");
+            OP(h3_gpu_swiglu_bf16(dit->gpu, dit->activated, dit->fc1, rows, FFN),
+               "DiT SwiGLU");
+            OP(h3_gpu_convrot_rotate_int8(dit->gpu, dit->int8_activation,
+                                          dit->int8_activation_scales,
+                                          dit->activated, rows, FFN),
+               "DiT fused ConvRot MLP-output rotate+quant");
+            OP(h3_gpu_linear_int8_prequant_bf16(
+                dit->gpu, mlp_output, dit->int8_activation,
+                dit->int8_activation_scales,
+                weight->fc2_int8, weight->fc2_scales, rows, FFN, HIDDEN,
+                dit->use_slower_uncached_int8_scales, 0),
+               "DiT int8 MLP output");
+        } else {
+            OP(h3_gpu_convrot_rotate_bf16(dit->gpu, convrot_scratch, dit->mod_mlp,
+                                          rows, HIDDEN),
+               "DiT ConvRot MLP-input rotation");
+            OP(h3_gpu_linear_int8_bf16(
+                dit->gpu, dit->fc1, dit->int8_activation,
+                dit->int8_activation_scales, convrot_scratch,
+                weight->fc1_int8, weight->fc1_scales, rows, HIDDEN, FFN * 2,
+                dit->use_slower_uncached_int8_scales, 0),
+               "DiT int8 MLP input");
+            OP(h3_gpu_swiglu_bf16(dit->gpu, dit->activated, dit->fc1, rows, FFN),
+               "DiT SwiGLU");
+            OP(h3_gpu_convrot_rotate_bf16(dit->gpu, convrot_scratch, dit->activated,
+                                          rows, FFN),
+               "DiT ConvRot MLP-output rotation");
+            OP(h3_gpu_linear_int8_bf16(
+                dit->gpu, mlp_output, dit->int8_activation,
+                dit->int8_activation_scales, convrot_scratch,
+                weight->fc2_int8, weight->fc2_scales, rows, FFN, HIDDEN,
+                dit->use_slower_uncached_int8_scales, 0),
+               "DiT int8 MLP output");
+        }
+    } else if (dit->int8_mlp && (weight->fc1_int8 || weight->fc2_int8)) {
+        if (weight->fc1_int8) {
+            if (fused_convrot) {
+                OP(h3_gpu_convrot_rotate_int8(dit->gpu, dit->int8_activation,
+                                              dit->int8_activation_scales,
+                                              dit->mod_mlp, rows, HIDDEN),
+                   "DiT fused ConvRot MLP-input rotate+quant");
+                OP(h3_gpu_linear_int8_prequant_bf16(
+                    dit->gpu, dit->fc1, dit->int8_activation,
+                    dit->int8_activation_scales,
+                    weight->fc1_int8, weight->fc1_scales, rows, HIDDEN, FFN * 2,
+                    dit->use_slower_uncached_int8_scales, 0),
+                   "DiT int8 MLP input");
+            } else {
+                const h3_gpu_tensor *fc1_input = dit->mod_mlp;
+                if (convrot) {
+                    OP(h3_gpu_convrot_rotate_bf16(dit->gpu, convrot_scratch,
+                                                  dit->mod_mlp, rows, HIDDEN),
+                       "DiT ConvRot MLP-input rotation");
+                    fc1_input = convrot_scratch;
+                }
+                OP(h3_gpu_linear_int8_bf16(
+                    dit->gpu, dit->fc1, dit->int8_activation,
+                    dit->int8_activation_scales, fc1_input,
+                    weight->fc1_int8, weight->fc1_scales, rows, HIDDEN, FFN * 2,
+                    dit->use_slower_uncached_int8_scales, 0),
+                   "DiT int8 MLP input");
+            }
         } else {
             OP(h3_gpu_linear_bf16(dit->gpu, dit->fc1, dit->mod_mlp, fc1_weight,
                                   NULL, rows, HIDDEN, FFN * 2),
@@ -2825,19 +2879,32 @@ static int run_block(h3_dit *dit, unsigned index, int step,
         OP(h3_gpu_swiglu_bf16(dit->gpu, dit->activated, dit->fc1, rows, FFN),
            "DiT SwiGLU");
         if (weight->fc2_int8) {
-            const h3_gpu_tensor *fc2_input = dit->activated;
-            if (convrot) {
-                OP(h3_gpu_convrot_rotate_bf16(dit->gpu, convrot_scratch,
+            if (fused_convrot) {
+                OP(h3_gpu_convrot_rotate_int8(dit->gpu, dit->int8_activation,
+                                              dit->int8_activation_scales,
                                               dit->activated, rows, FFN),
-                   "DiT ConvRot MLP-output rotation");
-                fc2_input = convrot_scratch;
+                   "DiT fused ConvRot MLP-output rotate+quant");
+                OP(h3_gpu_linear_int8_prequant_bf16(
+                    dit->gpu, mlp_output, dit->int8_activation,
+                    dit->int8_activation_scales,
+                    weight->fc2_int8, weight->fc2_scales, rows, FFN, HIDDEN,
+                    dit->use_slower_uncached_int8_scales, 0),
+                   "DiT int8 MLP output");
+            } else {
+                const h3_gpu_tensor *fc2_input = dit->activated;
+                if (convrot) {
+                    OP(h3_gpu_convrot_rotate_bf16(dit->gpu, convrot_scratch,
+                                                  dit->activated, rows, FFN),
+                       "DiT ConvRot MLP-output rotation");
+                    fc2_input = convrot_scratch;
+                }
+                OP(h3_gpu_linear_int8_bf16(
+                    dit->gpu, mlp_output, dit->int8_activation,
+                    dit->int8_activation_scales, fc2_input,
+                    weight->fc2_int8, weight->fc2_scales, rows, FFN, HIDDEN,
+                    dit->use_slower_uncached_int8_scales, 0),
+                   "DiT int8 MLP output");
             }
-            OP(h3_gpu_linear_int8_bf16(
-                dit->gpu, mlp_output, dit->int8_activation,
-                dit->int8_activation_scales, fc2_input,
-                weight->fc2_int8, weight->fc2_scales, rows, FFN, HIDDEN,
-                dit->use_slower_uncached_int8_scales, 0),
-               "DiT int8 MLP output");
         } else {
             OP(h3_gpu_linear_bf16(dit->gpu, mlp_output, dit->activated,
                                   fc2_weight, NULL, rows, FFN, HIDDEN),

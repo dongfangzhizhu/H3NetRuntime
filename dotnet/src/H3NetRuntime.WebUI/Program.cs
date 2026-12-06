@@ -68,6 +68,48 @@ startupLogger.LogInformation("H3 WebUI edition={Edition} port={Port} model={Mode
 var jobs = app.Services.GetRequiredService<JobManager>();
 jobs.Start();
 
+bool loopbackOnly = options.Host is "127.0.0.1" or "localhost" or "::1" or "[::1]";
+app.Use(async (ctx, next) =>
+{
+    ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
+    ctx.Response.Headers["Content-Security-Policy"] =
+        "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'";
+
+    if (loopbackOnly)
+    {
+        string host = ctx.Request.Host.Host;
+        if (!string.Equals(host, "127.0.0.1", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(host, "::1", StringComparison.OrdinalIgnoreCase))
+        {
+            ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+            await ctx.Response.WriteAsJsonAsync(new { error = "禁止非法 Host 头访问。" });
+            return;
+        }
+    }
+
+    if (HttpMethods.IsPost(ctx.Request.Method) ||
+        HttpMethods.IsPut(ctx.Request.Method) ||
+        HttpMethods.IsDelete(ctx.Request.Method))
+    {
+        string? origin = ctx.Request.Headers.Origin.FirstOrDefault();
+        if (!string.IsNullOrEmpty(origin))
+        {
+            if (!Uri.TryCreate(origin, UriKind.Absolute, out Uri? originUri) ||
+                !string.Equals(originUri.Host, ctx.Request.Host.Host, StringComparison.OrdinalIgnoreCase) ||
+                (ctx.Request.Host.Port.HasValue && originUri.Port != ctx.Request.Host.Port.Value))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+                await ctx.Response.WriteAsJsonAsync(new { error = "禁止跨站写操作。" });
+                return;
+            }
+        }
+    }
+
+    await next();
+});
+
 app.UseDefaultFiles();
 app.UseStaticFiles();
 
@@ -203,18 +245,20 @@ app.MapPost("/api/preload", (PreloadApiRequest? body, JobManager queue) =>
     }
 });
 
-app.MapPost("/api/model/select", (ModelSelectRequest body, WebUiOptions o, RuntimeHost host, JobManager queue) =>
+app.MapPost("/api/model/select", (ModelSelectRequest body, WebUiOptions o, JobManager queue) =>
 {
     if (!o.Advanced)
         return Results.Json(new { error = "通用版不支持切换模型包。" }, statusCode: StatusCodes.Status403Forbidden);
-    if (queue.Active().Count > 0)
-        return Results.Json(new { error = "请等当前任务结束后再切换模型。" }, statusCode: StatusCodes.Status409Conflict);
     if (string.IsNullOrWhiteSpace(body.ModelDir))
         return Results.BadRequest(new { error = "modelDir 不能为空。" });
     try
     {
-        host.Recreate(body.ModelDir, body.ConfigPath);
-        return Results.Ok(new { modelDir = host.ModelDir });
+        string modelDir = queue.SelectModel(body.ModelDir, body.ConfigPath);
+        return Results.Ok(new { modelDir });
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status409Conflict);
     }
     catch (Exception ex)
     {
@@ -222,12 +266,16 @@ app.MapPost("/api/model/select", (ModelSelectRequest body, WebUiOptions o, Runti
     }
 });
 
-app.MapPost("/api/cache/clear", (RuntimeHost host) =>
+app.MapPost("/api/cache/clear", (JobManager queue) =>
 {
     try
     {
-        host.Ensure().ClearCache();
-        return Results.Ok(new { cleared = true, info = host.CacheInfoJson });
+        string info = queue.ClearCache();
+        return Results.Ok(new { cleared = true, info });
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status409Conflict);
     }
     catch (Exception ex)
     {
@@ -276,6 +324,15 @@ app.MapPost("/api/upload", async (HttpRequest request, WebUiOptions o) =>
     string extension = Path.GetExtension(file.FileName).ToLowerInvariant();
     if (!allowedExtensions.Contains(extension))
         return Results.BadRequest(new { error = $"不支持的文件类型 {extension}。" });
+
+    // Validate file magic bytes before persisting to disk.
+    await using (Stream probe = file.OpenReadStream())
+    {
+        byte[] header = new byte[16];
+        int read = await probe.ReadAsync(header.AsMemory(0, header.Length));
+        if (!HasValidMediaMagic(extension, header.AsSpan(0, read)))
+            return Results.BadRequest(new { error = $"文件内容与扩展名 {extension} 不匹配。" });
+    }
 
     string baseName = Path.GetFileNameWithoutExtension(file.FileName);
     var safe = new System.Text.StringBuilder(baseName.Length);
@@ -335,3 +392,28 @@ static string Slash(string path) => path.Replace('\\', '/');
 /// stall a consecutive generation. "fast" is the safe one-shot default.
 /// </summary>
 static string VaePathOf(WebUiOptions o) => o.KeepResidentVae ? "resident-slow" : "fast";
+
+static bool HasValidMediaMagic(string ext, ReadOnlySpan<byte> h)
+{
+    if (h.Length < 4) return false;
+    return ext switch
+    {
+        ".png" => h.Length >= 8 && h[0] == 0x89 && h[1] == 0x50 && h[2] == 0x4E && h[3] == 0x47,
+        ".jpg" or ".jpeg" => h[0] == 0xFF && h[1] == 0xD8 && h[2] == 0xFF,
+        ".bmp" => h[0] == 0x42 && h[1] == 0x4D,
+        ".webp" => h.Length >= 12 && h[0] == 'R' && h[1] == 'I' && h[2] == 'F' && h[3] == 'F' &&
+                   h[8] == 'W' && h[9] == 'E' && h[10] == 'B' && h[11] == 'P',
+        ".wav" => h.Length >= 12 && h[0] == 'R' && h[1] == 'I' && h[2] == 'F' && h[3] == 'F' &&
+                  h[8] == 'W' && h[9] == 'A' && h[10] == 'V' && h[11] == 'E',
+        ".flac" => h[0] == 'f' && h[1] == 'L' && h[2] == 'a' && h[3] == 'C',
+        ".ogg" => h[0] == 'O' && h[1] == 'g' && h[2] == 'g' && h[3] == 'S',
+        ".mp3" => (h[0] == 'I' && h[1] == 'D' && h[2] == '3') || (h[0] == 0xFF && (h[1] & 0xE0) == 0xE0),
+        ".mkv" or ".webm" => h[0] == 0x1A && h[1] == 0x45 && h[2] == 0xDF && h[3] == 0xA3,
+        ".mp4" or ".mov" or ".m4a" => h.Length >= 8 &&
+            ((h[4] == 'f' && h[5] == 't' && h[6] == 'y' && h[7] == 'p') ||
+             (h[4] == 'm' && h[5] == 'o' && h[6] == 'o' && h[7] == 'v') ||
+             (h[4] == 'w' && h[5] == 'i' && h[6] == 'd' && h[7] == 'e') ||
+             (h[4] == 'm' && h[5] == 'd' && h[6] == 'a' && h[7] == 't')),
+        _ => false
+    };
+}

@@ -242,7 +242,7 @@ public sealed class H3GenerateRequest
             ["height"] = Height,
             ["frames"] = Frames,
             ["steps"] = Steps,
-            ["seed"] = Seed,
+            ["seed"] = Seed?.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["output"] = OutputPath,
             ["first_frame"] = FirstFramePath,
             ["last_frame"] = LastFramePath,
@@ -290,12 +290,15 @@ public sealed class H3GenerateResult
     [JsonPropertyName("frames")] public int Frames { get; set; }
     [JsonPropertyName("fps")] public int Fps { get; set; }
     [JsonPropertyName("sample_rate")] public int SampleRate { get; set; }
-    [JsonPropertyName("seed")] public long Seed { get; set; }
+    [JsonPropertyName("seed"), JsonConverter(typeof(FlexibleInt64Converter))]
+    public long Seed { get; set; }
     [JsonPropertyName("seed_string")] public string SeedString { get; set; } = string.Empty;
+    [JsonIgnore] public ulong SeedUInt64 { get; private set; }
     [JsonPropertyName("elapsed_ms")] public double ElapsedMilliseconds { get; set; }
     [JsonPropertyName("frames_per_second")] public double FramesPerSecond { get; set; }
     [JsonPropertyName("bytes")] public long Bytes { get; set; }
     [JsonPropertyName("pdd8")] public bool Pdd8 { get; set; }
+    [JsonPropertyName("effective_steps")] public int EffectiveSteps { get; set; }
 
     /// <summary>Engine phase transitions with their offset from the start.</summary>
     [JsonPropertyName("phases")] public List<H3PhaseTiming> Phases { get; set; } = new();
@@ -309,8 +312,42 @@ public sealed class H3GenerateResult
     {
         H3GenerateResult result = JsonSerializer.Deserialize<H3GenerateResult>(json)
             ?? throw new H3RuntimeException("the native library returned an empty result");
+        if (!string.IsNullOrWhiteSpace(result.SeedString) &&
+            ulong.TryParse(result.SeedString, System.Globalization.NumberStyles.Integer,
+                           System.Globalization.CultureInfo.InvariantCulture, out ulong exact))
+        {
+            result.SeedUInt64 = exact;
+            result.Seed = exact <= (ulong)long.MaxValue ? (long)exact : unchecked((long)exact);
+        }
+        else if (result.Seed >= 0)
+        {
+            result.SeedUInt64 = (ulong)result.Seed;
+        }
         result.RawJson = json;
         return result;
+    }
+
+    private sealed class FlexibleInt64Converter : JsonConverter<long>
+    {
+        public override long Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            if (reader.TokenType == JsonTokenType.Number)
+            {
+                if (reader.TryGetInt64(out long i)) return i;
+                if (reader.TryGetUInt64(out ulong u)) return unchecked((long)u);
+                if (reader.TryGetDouble(out double d)) return unchecked((long)d);
+            }
+            if (reader.TokenType == JsonTokenType.String &&
+                ulong.TryParse(reader.GetString(), System.Globalization.NumberStyles.Integer,
+                               System.Globalization.CultureInfo.InvariantCulture, out ulong parsed))
+            {
+                return unchecked((long)parsed);
+            }
+            return 0;
+        }
+
+        public override void Write(Utf8JsonWriter writer, long value, JsonSerializerOptions options) =>
+            writer.WriteNumberValue(value);
     }
 }
 

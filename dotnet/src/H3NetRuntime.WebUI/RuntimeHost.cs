@@ -9,6 +9,7 @@ namespace H3NetRuntime.WebUI;
 public sealed class RuntimeHost : IDisposable
 {
     private readonly object _sync = new();
+    private readonly object _createLock = new();
     private readonly WebUiOptions _options;
     private readonly ILogger<RuntimeHost> _logger;
     private H3Runtime? _runtime;
@@ -59,17 +60,26 @@ public sealed class RuntimeHost : IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_runtime is not null) return _runtime;
+        }
 
-            ModelDiscovery discovery = _discovery ??= ModelLocator.Resolve(_options);
-            if (!discovery.IsUsable)
+        lock (_createLock)
+        {
+            ModelDiscovery discovery;
+            lock (_sync)
             {
-                _lastError = discovery.Error;
-                throw new H3RuntimeException(H3Status.Model, discovery.Error ?? "model weights not found");
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (_runtime is not null) return _runtime;
+                discovery = _discovery ??= ModelLocator.Resolve(_options);
+                if (!discovery.IsUsable)
+                {
+                    _lastError = discovery.Error;
+                    throw new H3RuntimeException(H3Status.Model, discovery.Error ?? "model weights not found");
+                }
             }
 
             try
             {
-                _runtime = H3Runtime.Create(new H3RuntimeOptions
+                H3Runtime created = H3Runtime.Create(new H3RuntimeOptions
                 {
                     // The pack that was found is passed as an absolute path, so
                     // the engine never falls back to its own guess.
@@ -81,19 +91,28 @@ public sealed class RuntimeHost : IDisposable
                     ConfigPath = UsableConfigPath(),
                     KeepDit = _options.KeepDit,
                     CacheEnabled = _options.KeepResidentVae,
-                    TextCacheDir = Environment.GetEnvironmentVariable("H3_TEXT_CACHE_DIR")
+                    TextCacheDir = ResolveTextCacheDir()
                 });
-                _modelDir = _runtime.ModelDir;
-                _lastError = null;
+                lock (_sync)
+                {
+                    if (_disposed)
+                    {
+                        created.Dispose();
+                        throw new ObjectDisposedException(nameof(RuntimeHost));
+                    }
+                    _runtime = created;
+                    _modelDir = created.ModelDir;
+                    _lastError = null;
+                }
                 foreach (string line in discovery.Describe()) _logger.LogInformation("{Line}", line);
                 _logger.LogInformation(
                     "model ready: engine reads {PackDir} (composed={Composed}), model_dir={ModelDir}",
-                    _runtime.PackDir, _runtime.IsComposedPack, _modelDir);
-                return _runtime;
+                    created.PackDir, created.IsComposedPack, created.ModelDir);
+                return created;
             }
             catch (Exception ex)
             {
-                _lastError = ex.Message;
+                lock (_sync) _lastError = ex.Message;
                 _logger.LogError(ex, "cannot create h3rt runtime");
                 throw;
             }
@@ -119,49 +138,99 @@ public sealed class RuntimeHost : IDisposable
     /// <summary>Switches to another model pack. Caller must ensure no job runs.</summary>
     public void Recreate(string? modelDir, string? configPath)
     {
-        lock (_sync)
+        if (!string.IsNullOrWhiteSpace(modelDir) && !IsAllowedModelDir(modelDir))
+            throw new ArgumentException("模型目录不在允许的根目录范围内。", nameof(modelDir));
+
+        lock (_createLock)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            H3Runtime? previous = _runtime;
-            _runtime = null;
+            H3Runtime? previous;
+            ModelDiscovery discovery;
+            lock (_sync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                previous = _runtime;
+                _runtime = null;
+            }
             previous?.Dispose();
 
-            if (!string.IsNullOrWhiteSpace(modelDir))
-                _options.ModelDir = Path.GetFullPath(modelDir);
-            if (!string.IsNullOrWhiteSpace(configPath))
-                _options.ConfigPath = Path.GetFullPath(configPath);
-            _discovery = ModelLocator.Resolve(_options);
-
-            if (!_discovery.IsUsable)
+            lock (_sync)
             {
-                _lastError = _discovery.Error;
-                _logger.LogError("cannot switch model pack: {Error}", _lastError);
-                throw new H3RuntimeException(H3Status.Model, _lastError ?? "model weights not found");
+                if (!string.IsNullOrWhiteSpace(modelDir))
+                    _options.ModelDir = Path.GetFullPath(modelDir);
+                if (!string.IsNullOrWhiteSpace(configPath))
+                    _options.ConfigPath = Path.GetFullPath(configPath);
+                discovery = _discovery = ModelLocator.Resolve(_options);
+
+                if (!discovery.IsUsable)
+                {
+                    _lastError = discovery.Error;
+                    _logger.LogError("cannot switch model pack: {Error}", _lastError);
+                    throw new H3RuntimeException(H3Status.Model, _lastError ?? "model weights not found");
+                }
             }
 
             try
             {
-                _runtime = H3Runtime.Create(new H3RuntimeOptions
+                H3Runtime created = H3Runtime.Create(new H3RuntimeOptions
                 {
-                    ModelDir = _discovery.PackDir,
-                    Models = _discovery.Models.IsEmpty ? null : _discovery.Models,
+                    ModelDir = discovery.PackDir,
+                    Models = discovery.Models.IsEmpty ? null : discovery.Models,
                     PackCacheDir = _options.PackCacheDir,
                     ConfigPath = UsableConfigPath(),
                     KeepDit = _options.KeepDit,
                     CacheEnabled = _options.KeepResidentVae,
-                    TextCacheDir = Environment.GetEnvironmentVariable("H3_TEXT_CACHE_DIR")
+                    TextCacheDir = ResolveTextCacheDir()
                 });
-                _modelDir = _runtime.ModelDir;
-                _lastError = null;
-                _logger.LogInformation("model pack switched to {ModelDir}", _modelDir);
+                lock (_sync)
+                {
+                    _runtime = created;
+                    _modelDir = created.ModelDir;
+                    _lastError = null;
+                }
+                _logger.LogInformation("model pack switched to {ModelDir}", created.ModelDir);
             }
             catch (Exception ex)
             {
-                _lastError = ex.Message;
+                lock (_sync) _lastError = ex.Message;
                 _logger.LogError(ex, "cannot switch model pack");
                 throw;
             }
         }
+    }
+
+    private string? ResolveTextCacheDir()
+    {
+        string? disabled = Environment.GetEnvironmentVariable("H3_TEXT_CACHE");
+        if (string.Equals(disabled, "0", StringComparison.Ordinal)) return null;
+        string? explicitDir = Environment.GetEnvironmentVariable("H3_TEXT_CACHE_DIR");
+        if (!string.IsNullOrWhiteSpace(explicitDir)) return explicitDir;
+        string workDir = Path.GetDirectoryName(_options.HistoryFile) ?? _options.OutputDir;
+        string cacheDir = Path.Combine(workDir, "text-cache");
+        try { Directory.CreateDirectory(cacheDir); return cacheDir; }
+        catch { return null; }
+    }
+
+    internal bool IsAllowedModelDir(string modelDir)
+    {
+        try
+        {
+            if (modelDir.StartsWith("\\\\", StringComparison.Ordinal)) return false;
+            string full = Path.GetFullPath(modelDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string? root = _options.ModelRoot;
+            if (string.IsNullOrWhiteSpace(root))
+            {
+                string current = Discovery.PackDir ?? ModelDir;
+                root = string.IsNullOrWhiteSpace(current)
+                    ? Environment.GetEnvironmentVariable("H3_MODEL_ROOT")
+                    : Path.GetDirectoryName(current.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            }
+            if (string.IsNullOrWhiteSpace(root)) return true;
+            string normRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            return string.Equals(full, normRoot, cmp) ||
+                   full.StartsWith(normRoot + Path.DirectorySeparatorChar, cmp);
+        }
+        catch { return false; }
     }
 
     /// <summary>Re-runs the file probes (after the user drops weights in place).</summary>

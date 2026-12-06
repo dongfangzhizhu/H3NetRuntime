@@ -9228,6 +9228,7 @@ int h3_gpu_quantize_weight_int8(h3_gpu *gpu, h3_gpu_tensor *output,
 struct h3_convrot_args {
     uint32_t groups;
     uint32_t columns;
+    uint32_t rows;
     float levels;
     float inverse_norm;
 };
@@ -9272,11 +9273,17 @@ __global__ static void h3_convrot_rotate_int8_kernel(
     h3_convrot_args args) {
     uint32_t row = (uint32_t)blockIdx.x;
     uint32_t tid = threadIdx.x;
+    int8_t *row_output = output + (size_t)row * args.columns;
+    if (row >= args.rows) {
+        for (uint32_t group = 0; group < args.groups; group++)
+            row_output[(size_t)group * H3_CONVROT_GROUP + tid] = 0;
+        if (tid == 0) scales[row] = 1.0f;
+        return;
+    }
     extern __shared__ float shared[];
     float *tile = shared;
     float *reductions = shared + H3_CONVROT_GROUP;
     const uint16_t *row_input = input + (size_t)row * args.columns;
-    int8_t *row_output = output + (size_t)row * args.columns;
 
     float local_max = 0.0f;
     for (uint32_t group = 0; group < args.groups; group++) {
@@ -9332,10 +9339,15 @@ int h3_gpu_convrot_rotate_int8(h3_gpu *gpu, h3_gpu_tensor *quant,
     /* 2^-4: H is orthonormal (four stages of +/- adds would grow the norm by
      * 16), which is what makes the stored weights and the rotated activation
      * interchangeable with the unrotated projection. */
-    h3_convrot_args args = {columns / H3_CONVROT_GROUP, columns,
+    uint32_t padded_rows = (rows + 127u) & ~127u;
+    if (padded_rows < rows ||
+        quant->elements < (size_t)padded_rows * columns ||
+        scales->elements < padded_rows)
+        padded_rows = rows;
+    h3_convrot_args args = {columns / H3_CONVROT_GROUP, columns, rows,
                             h3_int8_levels(), 1.0f / 16.0f};
     size_t shared = 2u * H3_CONVROT_GROUP * sizeof(float);
-    h3_convrot_rotate_int8_kernel<<<rows, H3_CONVROT_GROUP, shared,
+    h3_convrot_rotate_int8_kernel<<<padded_rows, H3_CONVROT_GROUP, shared,
                                      gpu->stream>>>(
         (const uint16_t *)input_bf16->device, (int8_t *)quant->device,
         (float *)scales->device, args);
@@ -9376,7 +9388,7 @@ int h3_gpu_convrot_rotate_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
         output->elements < (size_t)rows * columns)
         return h3_gpu_fail(
             gpu, "invalid ConvRot BF16 rotation request (needs columns %% 256)");
-    h3_convrot_args args = {columns / H3_CONVROT_GROUP, columns, 0.0f,
+    h3_convrot_args args = {columns / H3_CONVROT_GROUP, columns, rows, 0.0f,
                             1.0f / 16.0f};
     size_t shared = H3_CONVROT_GROUP * sizeof(float);
     h3_convrot_rotate_bf16_kernel<<<rows, H3_CONVROT_GROUP, shared,
@@ -9384,6 +9396,102 @@ int h3_gpu_convrot_rotate_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
         (const uint16_t *)input->device, (uint16_t *)output->device, args);
     gpu->stats.direct_dispatches++;
     return h3_cuda_check(gpu, cudaGetLastError(), "h3_convrot_rotate_bf16");
+}
+
+/* Inverse of the checkpoint-side ConvRot rotation, applied to raw INT8 codes.
+ * The dequantiser does H(q * scale/16), and H is linear, so unrotating the
+ * integer codes first and folding scale/16 into the new per-row scale yields
+ * the same F32 weights without ever expanding them to host F32. */
+__device__ __forceinline__ static void h3_convrot_hadamard_inverse_group(
+    float *tile, uint32_t tid) {
+    __syncthreads();
+    for (uint32_t stride = 1u; stride < H3_CONVROT_GROUP; stride *= 4u) {
+        if (tid < H3_CONVROT_GROUP / 4u) {
+            float *base = tile + (tid / stride) * 4u * stride;
+            uint32_t lane = tid % stride;
+            float x0 = base[lane];
+            float x1 = base[stride + lane];
+            float x2 = base[2u * stride + lane];
+            float x3 = base[3u * stride + lane];
+            float sum = (x0 + x1) + (x2 + x3);
+            base[lane] = sum - 2.0f * x3;
+            base[stride + lane] = sum - 2.0f * x2;
+            base[2u * stride + lane] = sum - 2.0f * x1;
+            base[3u * stride + lane] = sum - 2.0f * x0;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ static void h3_convrot_unrotate_i8_kernel(
+    const int8_t *input, const float *input_scales,
+    int8_t *output, float *output_scales, uint32_t rows, uint32_t groups,
+    float levels) {
+    uint32_t row = (uint32_t)blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    if (row >= rows) return;
+    extern __shared__ float shared[];
+    float *tile = shared;
+    float *reductions = shared + H3_CONVROT_GROUP;
+    const int8_t *row_input = input + (size_t)row * groups * H3_CONVROT_GROUP;
+    int8_t *row_output = output + (size_t)row * groups * H3_CONVROT_GROUP;
+
+    float local_max = 0.0f;
+    for (uint32_t group = 0; group < groups; group++) {
+        tile[tid] = (float)row_input[(size_t)group * H3_CONVROT_GROUP + tid];
+        h3_convrot_hadamard_inverse_group(tile, tid);
+        float value = fabsf(tile[tid]);
+        if (value > local_max) local_max = value;
+    }
+    reductions[tid] = local_max;
+    __syncthreads();
+    for (uint32_t stride = H3_CONVROT_GROUP / 2u; stride; stride >>= 1u) {
+        if (tid < stride && reductions[tid + stride] > reductions[tid])
+            reductions[tid] = reductions[tid + stride];
+        __syncthreads();
+    }
+    float amax = reductions[0];
+    float inverse = levels / (amax > 0.0f ? amax : 1.0f);
+    /* The checkpoint scale contains the 2^-4 that makes H orthonormal. */
+    if (tid == 0)
+        output_scales[row] = input_scales[row] * (1.0f / 16.0f) *
+                            (amax > 0.0f ? amax / levels : 1.0f / levels);
+
+    for (uint32_t group = 0; group < groups; group++) {
+        tile[tid] = (float)row_input[(size_t)group * H3_CONVROT_GROUP + tid];
+        h3_convrot_hadamard_inverse_group(tile, tid);
+        int quantized = (int)rintf(tile[tid] * inverse);
+        if (quantized > (int)levels) quantized = (int)levels;
+        if (quantized < -(int)levels) quantized = -(int)levels;
+        row_output[(size_t)group * H3_CONVROT_GROUP + tid] =
+            (int8_t)quantized;
+    }
+}
+
+int h3_gpu_convrot_unrotate_i8(h3_gpu *gpu, h3_gpu_tensor *output,
+                               h3_gpu_tensor *output_scales,
+                               const h3_gpu_tensor *input,
+                               const h3_gpu_tensor *input_scales,
+                               uint32_t rows, uint32_t columns) {
+    if (!gpu || !output || !output_scales || !input || !input_scales ||
+        !rows || !columns || (columns % H3_CONVROT_GROUP) != 0u ||
+        input->dtype != H3_GPU_I8 || output->dtype != H3_GPU_I8 ||
+        input_scales->dtype != H3_GPU_F32 ||
+        output_scales->dtype != H3_GPU_F32 ||
+        input->elements < (size_t)rows * columns ||
+        output->elements < (size_t)rows * columns ||
+        input_scales->elements < rows || output_scales->elements < rows)
+        return h3_gpu_fail(gpu, "invalid ConvRot INT8 unrotation request");
+    uint32_t padded_rows = (rows + 127u) & ~127u;
+    if (padded_rows < rows) padded_rows = rows;
+    h3_convrot_unrotate_i8_kernel<<<padded_rows, H3_CONVROT_GROUP,
+                                    2u * H3_CONVROT_GROUP * sizeof(float),
+                                    gpu->stream>>>(
+        (const int8_t *)input->device, (const float *)input_scales->device,
+        (int8_t *)output->device, (float *)output_scales->device,
+        rows, columns / H3_CONVROT_GROUP, h3_int8_levels());
+    gpu->stats.direct_dispatches++;
+    return h3_cuda_check(gpu, cudaGetLastError(), "h3_convrot_unrotate_i8");
 }
 
 __global__ static void h3_quantize_f32_int8_rows_kernel(
@@ -9812,6 +9920,24 @@ int h3_gpu_linear_int8_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
         gpu, output, quantized_input, input_scales, input, weight,
         weight_scales, rows, input_dim, output_dim,
         use_slower_uncached_int8_scales, 0, defer_scales);
+    h3_gpu_op_end(gpu);
+    return ok;
+}
+
+int h3_gpu_linear_int8_prequant_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
+                                     h3_gpu_tensor *quantized_input,
+                                     h3_gpu_tensor *input_scales,
+                                     const h3_gpu_tensor *weight,
+                                     const h3_gpu_tensor *weight_scales,
+                                     uint32_t rows, uint32_t input_dim,
+                                     uint32_t output_dim,
+                                     int use_slower_uncached_int8_scales,
+                                     int defer_scales) {
+    h3_gpu_op_begin(gpu, H3_GPU_OP_LINEAR);
+    int ok = h3_gpu_linear_int8_bf16_impl(
+        gpu, output, quantized_input, input_scales, NULL, weight,
+        weight_scales, rows, input_dim, output_dim,
+        use_slower_uncached_int8_scales, 1, defer_scales);
     h3_gpu_op_end(gpu);
     return ok;
 }
@@ -11019,6 +11145,15 @@ int h3_gpu_device_memory_live(uint64_t *used_bytes) {
         return 0;
     if (used_bytes) *used_bytes = value;
     return 1;
+}
+
+void h3_gpu_pool_trim(uint64_t min_bytes_to_keep) {
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) return;
+    cudaMemPool_t pool = NULL;
+    if (cudaDeviceGetDefaultMemPool(&pool, device) != cudaSuccess || !pool)
+        return;
+    (void)cudaMemPoolTrimTo(pool, (size_t)min_bytes_to_keep);
 }
 
 int h3_gpu_mem_query(h3_gpu *gpu, h3_gpu_mem_stats *stats) {

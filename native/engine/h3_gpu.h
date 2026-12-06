@@ -137,6 +137,7 @@ int h3_gpu_device_memory(uint64_t *free_bytes, uint64_t *total_bytes);
  * one, and it still says 13 GiB.  Returns 0 when the pool is not in use (then
  * total-free is the live number). */
 int h3_gpu_device_memory_live(uint64_t *used_bytes);
+void h3_gpu_pool_trim(uint64_t min_bytes_to_keep);
 /* Stream-ordered pool bookkeeping, for diagnosing allocator behaviour under a
  * near-full card: used/reserved are the pool's own view, high-water marks are
  * per-pool maxima since process start, and mallocs/malloc_fails count
@@ -529,6 +530,15 @@ int h3_gpu_convrot_rotate_int8(h3_gpu *gpu, h3_gpu_tensor *quant,
 int h3_gpu_convrot_rotate_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                                const h3_gpu_tensor *input, uint32_t rows,
                                uint32_t columns);
+/* Undo the 256-column ConvRot rotation on a checkpoint's INT8 weight codes and
+ * requantise the unrotated weights, preserving the per-output-row scale that
+ * h3_gpu_linear_f32_int8 expects. Loading rotated checkpoint codes straight
+ * into the VAE GEMM produces checkerboard-corrupted frames. */
+int h3_gpu_convrot_unrotate_i8(h3_gpu *gpu, h3_gpu_tensor *output,
+                               h3_gpu_tensor *output_scales,
+                               const h3_gpu_tensor *input,
+                               const h3_gpu_tensor *input_scales,
+                               uint32_t rows, uint32_t columns);
 /* F32 weights, one scale per output row. Used by opt-in H3_INT8_VAE. */
 int h3_gpu_quantize_weight_f32_int8(h3_gpu *gpu, h3_gpu_tensor *output,
                                     h3_gpu_tensor *scales,
@@ -581,6 +591,15 @@ int h3_gpu_linear_int8_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                             uint32_t output_dim,
                             int use_slower_uncached_int8_scales,
                             int defer_scales);
+int h3_gpu_linear_int8_prequant_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
+                                     h3_gpu_tensor *quantized_input,
+                                     h3_gpu_tensor *input_scales,
+                                     const h3_gpu_tensor *weight,
+                                     const h3_gpu_tensor *weight_scales,
+                                     uint32_t rows, uint32_t input_dim,
+                                     uint32_t output_dim,
+                                     int use_slower_uncached_int8_scales,
+                                     int defer_scales);
 /* Consume SDPA's native [head,row,dimension] BF16 layout without a full
  * BF16 transpose, gathering directly into the projection's row-major int8. */
 int h3_gpu_linear_int8_head_major_bf16(

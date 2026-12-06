@@ -218,6 +218,7 @@ void h3_cache_set_enabled(h3_ctx *ctx, int enabled);
  * streaming the encoder again. Returns 1 when the directory is usable. */
 int h3_set_text_cache_dir(h3_ctx *ctx, const char *dir);
 void h3_cache_clear(h3_ctx *ctx);
+void h3_cache_clear_transient(h3_ctx *ctx);
 void h3_cache_get_info(const h3_ctx *ctx, h3_cache_info *info);
 
 /* Generate media, delivering decoded frames incrementally through on_frame. */

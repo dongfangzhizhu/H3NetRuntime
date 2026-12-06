@@ -596,17 +596,16 @@ static h3_gpu_tensor *load_2d(load_context *load, const char *name,
     return defer(load, load_weight(load, name, 2, shape));
 }
 
-static int text_prefetch_threads(void) {
+static int is_wsl_mnt_path(const char *path) {
+    return path && strncmp(path, "/mnt/", 5) == 0;
+}
+
+static int text_prefetch_threads(const char *weight_directory) {
     const char *value = getenv("H3_QWEN_PREFETCH");
-    /* The model sits on a 7200 RPM HDD behind WSL 9p (/mnt/d), and the
-     * checkpoint stores tensors contiguously in consumption order, so one
-     * sequential stream is the optimal access pattern. Every additional
-     * concurrent reader forces seeks: 8-16 back-to-back readers collapse
-     * aggregate throughput to ~40 MB/s (lane_probe on fresh regions; the
-     * apparently faster multi-reader probes were served by the Windows
-     * cache). H3_QWEN_PREFETCH still overrides; =8 restores the old
-     * behavior. */
-    if (!value || !*value) return 1;
+    /* On WSL 9p (/mnt/...) concurrent readers can contend with 9p/HDD seeks,
+     * so default to 1 there. On native Windows/Linux NVMe SSDs, 2 readers keep
+     * the dequantize+upload pipeline fed without thrashing. */
+    if (!value || !*value) return is_wsl_mnt_path(weight_directory) ? 1 : 2;
     if (!strcmp(value, "0")) return 0;
     char *tail = NULL;
     long threads = strtol(value, &tail, 10);
@@ -615,14 +614,11 @@ static int text_prefetch_threads(void) {
     return (int)threads;
 }
 
-static int text_prefetch_depth(const h3_gpu *gpu) {
+static int text_prefetch_depth(const h3_gpu *gpu,
+                               const char *weight_directory) {
     const char *value = getenv("H3_QWEN_PREFETCH_DEPTH");
-    /* Depth 2 would keep two layer readers in flight; on the /mnt/d HDD two
-     * concurrent streams seek against each other and lose most of the
-     * sequential bandwidth. One reader + the in-tensor chunk pipe is faster.
-     * H3_QWEN_PREFETCH_DEPTH still overrides. */
     (void)gpu;
-    if (!value || !*value) return 1;
+    if (!value || !*value) return is_wsl_mnt_path(weight_directory) ? 1 : 2;
     char *tail = NULL;
     long depth = strtol(value, &tail, 10);
     if (!tail || *tail || depth < 1) depth = 1;
@@ -1121,9 +1117,10 @@ static int text_encode_bf16_impl(
         }
     }
 
-    int prefetch_threads = text_prefetch_threads();
+    int prefetch_threads = text_prefetch_threads(weight_directory);
     int prefetch_layers = prefetch_threads > 0 && layer_count > 1;
-    int prefetch_depth = prefetch_layers ? text_prefetch_depth(gpu) : 0;
+    int prefetch_depth =
+        prefetch_layers ? text_prefetch_depth(gpu, weight_directory) : 0;
     text_prefetch_slot slots[6];
     memset(slots, 0, sizeof(slots));
     text_layer_weights weights;

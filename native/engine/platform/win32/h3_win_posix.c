@@ -31,10 +31,29 @@
  * Environment
  * ---------------------------------------------------------------------- */
 
+static wchar_t *h3_win_utf8_to_wide(const char *utf8) {
+    if (!utf8) return NULL;
+    int length = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
+    if (length <= 0) return NULL;
+    wchar_t *wide = (wchar_t *)malloc((size_t)length * sizeof(wchar_t));
+    if (!wide) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wide, length) <= 0) {
+        free(wide);
+        return NULL;
+    }
+    return wide;
+}
+
 int h3_win_mkdir(const char *path) {
     if (!path || !*path) {
         errno = EINVAL;
         return -1;
+    }
+    wchar_t *wide = h3_win_utf8_to_wide(path);
+    if (wide) {
+        int rc = _wmkdir(wide);
+        free(wide);
+        return rc;
     }
     return _mkdir(path);
 }
@@ -99,6 +118,12 @@ int h3_win_open(const char *path, int flags, ...) {
         va_start(arguments, flags);
         mode = va_arg(arguments, int);
         va_end(arguments);
+    }
+    wchar_t *wide = h3_win_utf8_to_wide(path);
+    if (wide) {
+        int fd = _wopen(wide, flags | _O_BINARY, mode);
+        free(wide);
+        return fd;
     }
     return _open(path, flags | _O_BINARY, mode);
 }

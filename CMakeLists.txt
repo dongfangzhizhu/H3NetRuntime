@@ -21,8 +21,9 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(H3_ENGINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/native/engine" CACHE PATH
     "Directory holding the vendored h3-spark.c sources")
 set(H3_CUDA_ARCH "89" CACHE STRING "CUDA compute capability (89 = RTX 4090, 121 = GB10)")
-set(CMAKE_CUDA_ARCHITECTURES "${H3_CUDA_ARCH}")
+set(CMAKE_CUDA_ARCHITECTURES "${H3_CUDA_ARCH}-real;${H3_CUDA_ARCH}-virtual")
 add_compile_definitions(H3_SM_ARCH=${H3_CUDA_ARCH})
+option(H3_ENABLE_AUX_MODELS "Build unused auxiliary Z-Image/Wan2.2/Qwen2.1 engines" OFF)
 
 if(NOT EXISTS "${H3_ENGINE_DIR}/h3.c")
     message(FATAL_ERROR "h3.c not found under H3_ENGINE_DIR='${H3_ENGINE_DIR}'")
@@ -35,11 +36,14 @@ set(H3_LIB_SOURCES
     h3_video_vae.c h3_video_encoder.c h3_audio_vae.c h3_ffmpeg.c
     h3_terminal.c h3_vision_encoder.c h3_multimodal.c h3_device.c
     h3_cuda.c h3_tokenizer.c h3_hash.c h3_quanto.c h3_nunchaku.c
-    h3_zimage_dit.c h3_zimage_vae.c h3_zimage_pipeline.c h3_zimage_text.c
-    h3_wan22_dit.c h3_wan22_text.c h3_wan22_tokenizer.c h3_wan22_vae.c
-    h3_wan22_pipeline.c h3_wan22_solver.c
-    h3_qwen21_dit.c h3_qwen21_text.c h3_qwen21_vae.c h3_qwen21_pipeline.c
     third_party/cJSON.c)
+if(H3_ENABLE_AUX_MODELS)
+    list(APPEND H3_LIB_SOURCES
+        h3_zimage_dit.c h3_zimage_vae.c h3_zimage_pipeline.c h3_zimage_text.c
+        h3_wan22_dit.c h3_wan22_text.c h3_wan22_tokenizer.c h3_wan22_vae.c
+        h3_wan22_pipeline.c h3_wan22_solver.c
+        h3_qwen21_dit.c h3_qwen21_text.c h3_qwen21_vae.c h3_qwen21_pipeline.c)
+endif()
 set(H3_CUDA_SOURCES h3_gpu.cu h3_gpu_stubs.c)
 set(H3_WIN_SOURCES
     platform/win32/h3_win_posix.c platform/win32/h3_win_spawn.c
@@ -82,7 +86,7 @@ if(WIN32)
     target_compile_options(h3rt PRIVATE
         "$<$<COMPILE_LANGUAGE:C>:/std:c11;/utf-8;/openmp:llvm;/W3;/FI${H3_PLATFORM_HEADER}>"
         "$<$<COMPILE_LANGUAGE:CXX>:/std:c++17;/utf-8;/openmp:llvm;/W3;/FI${H3_PLATFORM_HEADER}>"
-        "$<$<COMPILE_LANGUAGE:CUDA>:-O2;-Xcompiler=/utf-8,-Xcompiler=/openmp:llvm,-Xcompiler=/FI${H3_PLATFORM_HEADER}>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:-O3;-Xcompiler=/utf-8,-Xcompiler=/openmp:llvm,-Xcompiler=/FI${H3_PLATFORM_HEADER}>"
         "$<$<COMPILE_LANGUAGE:CXX>:/bigobj>"
         "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>")
     target_link_options(h3rt PRIVATE "/STACK:8388608")
@@ -91,7 +95,7 @@ else()
     target_compile_options(h3rt PRIVATE
         "$<$<COMPILE_LANGUAGE:C>:-O2;-Wall;-Wextra;-fopenmp>"
         "$<$<COMPILE_LANGUAGE:CXX>:-O2;-fopenmp>"
-        "$<$<COMPILE_LANGUAGE:CUDA>:-O2;-Xcompiler=-fPIC>")
+        "$<$<COMPILE_LANGUAGE:CUDA>:-O3;-Xcompiler=-fPIC>")
     find_package(OpenMP QUIET)
     if(OpenMP_C_FOUND)
         target_link_libraries(h3rt PRIVATE OpenMP::OpenMP_C)
