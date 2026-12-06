@@ -613,20 +613,88 @@ const char *h3_segment_name(h3_segment_kind kind) {
     return "unknown";
 }
 
+/* PyTorch CPU RNG parity -------------------------------------------------
+ * ComfyUI's prepare_noise() does torch.manual_seed(seed) followed by
+ * torch.randn(latent_shape, dtype=torch.float32, device="cpu"). ATen seeds
+ * at::mt19937 exactly like the reference implementation below and, for a
+ * contiguous F32 tensor of at least 16 elements, fills 16 uniforms at a time
+ * and applies an in-place 8-pair Box-Muller (NormalFill16). Mirroring both is
+ * what makes the same seed select the same initial latent on both engines. */
+#define H3_RNG_MT_STATE_M 397
+#define H3_RNG_MATRIX_A UINT32_C(0x9908b0df)
+#define H3_RNG_UPPER_MASK UINT32_C(0x80000000)
+#define H3_RNG_LOWER_MASK UINT32_C(0x7fffffff)
+#define H3_RNG_UNIFORM_MASK UINT32_C(0xffffff)
+#define H3_RNG_UNIFORM_DIVISOR (1.0f / 16777216.0f)
+#define H3_RNG_TWO_PI 6.283185307179586476925286766559f
+
+static uint32_t h3_rng_twist_word(uint32_t upper, uint32_t lower) {
+    uint32_t y = (upper & H3_RNG_UPPER_MASK) | (lower & H3_RNG_LOWER_MASK);
+    return (y >> 1) ^ ((y & 1u) ? H3_RNG_MATRIX_A : 0u);
+}
+
+static void h3_rng_next_state(h3_rng *rng) {
+    uint32_t *state = rng->state;
+    int index;
+    rng->left = H3_RNG_MT_STATE_N;
+    rng->next = 0;
+    for (index = 0; index < H3_RNG_MT_STATE_N - H3_RNG_MT_STATE_M; index++) {
+        state[index] = state[index + H3_RNG_MT_STATE_M] ^
+                       h3_rng_twist_word(state[index], state[index + 1]);
+    }
+    for (; index < H3_RNG_MT_STATE_N - 1; index++) {
+        state[index] = state[index + H3_RNG_MT_STATE_M - H3_RNG_MT_STATE_N] ^
+                       h3_rng_twist_word(state[index], state[index + 1]);
+    }
+    state[H3_RNG_MT_STATE_N - 1] =
+        state[H3_RNG_MT_STATE_M - 1] ^
+        h3_rng_twist_word(state[H3_RNG_MT_STATE_N - 1], state[0]);
+}
+
 uint32_t h3_rng_u32(h3_rng *rng) {
-    uint64_t old_state = rng->state;
-    rng->state = old_state * UINT64_C(6364136223846793005) + rng->increment;
-    uint32_t shifted = (uint32_t)(((old_state >> 18u) ^ old_state) >> 27u);
-    uint32_t rotation = (uint32_t)(old_state >> 59u);
-    return (shifted >> rotation) | (shifted << ((-(int32_t)rotation) & 31));
+    if (--rng->left == 0) h3_rng_next_state(rng);
+    uint32_t y = rng->state[rng->next++];
+    y ^= y >> 11;
+    y ^= (y << 7) & UINT32_C(0x9d2c5680);
+    y ^= (y << 15) & UINT32_C(0xefc60000);
+    y ^= y >> 18;
+    return y;
 }
 
 void h3_rng_seed(h3_rng *rng, uint64_t seed) {
-    memset(rng, 0, sizeof(*rng));
-    rng->increment = (seed << 1u) | 1u;
-    (void)h3_rng_u32(rng);
-    rng->state += seed ^ UINT64_C(0x9e3779b97f4a7c15);
-    (void)h3_rng_u32(rng);
+    rng->seed = seed;
+    rng->state[0] = (uint32_t)seed;
+    for (uint32_t index = 1; index < H3_RNG_MT_STATE_N; index++) {
+        uint32_t previous = rng->state[index - 1];
+        rng->state[index] =
+            UINT32_C(1812433253) * (previous ^ (previous >> 30)) + index;
+    }
+    rng->left = 1;
+    rng->next = 0;
+    rng->spare = 0.0f;
+    rng->has_spare = 0;
+}
+
+float h3_rng_uniform_f32(h3_rng *rng) {
+    return (float)(h3_rng_u32(rng) & H3_RNG_UNIFORM_MASK) *
+           H3_RNG_UNIFORM_DIVISOR;
+}
+
+static void h3_rng_normal_fill16(float *data) {
+    for (int index = 0; index < 8; index++) {
+        float u1 = 1.0f - data[index];
+        float u2 = data[index + 8];
+        float radius = sqrtf(-2.0f * logf(u1));
+        float theta = H3_RNG_TWO_PI * u2;
+        data[index] = fmaf(radius * cosf(theta), 1.0f, 0.0f);
+        data[index + 8] = fmaf(radius * sinf(theta), 1.0f, 0.0f);
+    }
+}
+
+static void h3_rng_normal_block(h3_rng *rng, float *output) {
+    for (int index = 0; index < 16; index++)
+        output[index] = h3_rng_uniform_f32(rng);
+    h3_rng_normal_fill16(output);
 }
 
 float h3_rng_normal(h3_rng *rng) {
@@ -634,18 +702,69 @@ float h3_rng_normal(h3_rng *rng) {
         rng->has_spare = 0;
         return rng->spare;
     }
-    double u1 = ((double)h3_rng_u32(rng) + 1.0) / 4294967297.0;
-    double u2 = ((double)h3_rng_u32(rng) + 0.5) / 4294967296.0;
-    double radius = sqrt(-2.0 * log(u1));
-    double angle = 2.0 * 3.14159265358979323846 * u2;
-    rng->spare = (float)(radius * sin(angle));
+    float block[16];
+    h3_rng_normal_block(rng, block);
+    rng->spare = block[8];
     rng->has_spare = 1;
-    return (float)(radius * cos(angle));
+    return block[0];
 }
 
 void h3_rng_fill_normal(h3_rng *rng, float *values, size_t count) {
-    for (size_t index = 0; index < count; index++) {
-        values[index] = h3_rng_normal(rng);
+    if (!rng || !values || count == 0) return;
+    if (count < 16) {
+        /* ATen uses the scalar distribution below 16 elements; no H3 latent
+         * is that small, but keep the same 16-lane stream for callers. */
+        float block[16];
+        h3_rng_normal_block(rng, block);
+        memcpy(values, block, count * sizeof(*values));
+        return;
+    }
+    /* normal_fill() first writes `count` uniforms into the output, then
+     * transforms every full 16-element block in place. The RNG must therefore
+     * have consumed exactly `count` uniforms before the tail is regenerated. */
+    for (size_t index = 0; index < count; index++)
+        values[index] = h3_rng_uniform_f32(rng);
+    for (size_t index = 0; index + 16 <= count; index += 16)
+        h3_rng_normal_fill16(values + index);
+    if (count % 16u != 0u) {
+        h3_rng_normal_block(rng, values + count - 16);
+    }
+}
+
+void h3_rng_fill_normal_blend(h3_rng *rng, float *values, size_t count,
+                              float value_scale, float noise_scale) {
+    if (!rng || !values || count == 0) return;
+    float block[16];
+    if (count < 16) {
+        h3_rng_normal_block(rng, block);
+        for (size_t index = 0; index < count; index++)
+            values[index] = value_scale * values[index] + noise_scale * block[index];
+        return;
+    }
+    /* Same stream as h3_rng_fill_normal: consume the count uniforms ATen
+     * would have written into a scratch tensor, transform the full blocks,
+     * skip the unconsumed tail remainder, then regenerate the final 16. The
+     * regenerated tail overlaps the last full block, so keep the original
+     * condition values there: ComfyUI blends the finished noise exactly once. */
+    size_t remainder = count % 16u;
+    float tail_original[16];
+    if (remainder != 0u)
+        memcpy(tail_original, values + count - 16, sizeof(tail_original));
+    for (size_t index = 0; index + 16 <= count; index += 16) {
+        h3_rng_normal_block(rng, block);
+        for (int lane = 0; lane < 16; lane++) {
+            float *value = values + index + (size_t)lane;
+            *value = value_scale * *value + noise_scale * block[lane];
+        }
+    }
+    for (size_t index = 0; index < remainder; index++)
+        (void)h3_rng_uniform_f32(rng);
+    if (remainder != 0u) {
+        h3_rng_normal_block(rng, block);
+        for (int lane = 0; lane < 16; lane++) {
+            float *value = values + count - 16 + (size_t)lane;
+            *value = value_scale * tail_original[lane] + noise_scale * block[lane];
+        }
     }
 }
 

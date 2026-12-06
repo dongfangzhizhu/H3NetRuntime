@@ -311,14 +311,38 @@ static char *h3_text_cache_key(const h3_ctx *ctx, const char *prompt,
                                const char *tokenizer_path, int ref2va,
                                int render_width, int render_height,
                                const char *first_frame,
-                               const char *last_frame) {
-    if (!h3_text_cache_enabled(ctx) || ref2va) return NULL;
+                               const char *last_frame,
+                               const h3_reference *references,
+                               size_t reference_count,
+                               h3_reference_image_size reference_image_size) {
+    if (!h3_text_cache_enabled(ctx)) return NULL;
     h3_key key = {0};
     if (!h3_key_append(&key, "h3-text-cache-1|mode=%s|prompt=%zu:%s",
-                       first_frame || last_frame ? "fl2va" : "t2va",
+                       ref2va ? "ref2va" :
+                       (first_frame || last_frame ? "fl2va" : "t2va"),
                        strlen(prompt), prompt) ||
         !h3_key_file(&key, "tokenizer", tokenizer_path)) goto failed;
-    if (first_frame || last_frame) {
+    if (ref2va) {
+        /* Ref2VA text embeddings include the Qwen vision tokens of every
+         * reference, so the cache key has to cover the ordered references and
+         * their canvas policy. */
+        if (!h3_key_append(&key, "|render=%dx%d|ref_size=%d|refs=%zu",
+                           render_width, render_height,
+                           (int)reference_image_size, reference_count))
+            goto failed;
+        for (size_t index = 0; index < reference_count; index++) {
+            const h3_reference *reference = &references[index];
+            if (!h3_key_append(&key, "|ref%zu.kind=%d", index,
+                               (int)reference->kind) ||
+                !h3_key_file_hash(&key, "path", reference->path)) goto failed;
+            if (reference->audio_path &&
+                !h3_key_file_hash(&key, "audio", reference->audio_path))
+                goto failed;
+            if (!h3_key_append(&key, "|ref%zu.embedded=%d", index,
+                               reference->include_embedded_audio ? 1 : 0))
+                goto failed;
+        }
+    } else if (first_frame || last_frame) {
         if (!h3_key_append(&key, "|render=%dx%d", render_width,
                            render_height) ||
             !h3_key_file_hash(&key, "first", first_frame) ||
@@ -718,11 +742,13 @@ static int h3_conditioning_cache_load(
 }
 
 static void h3_augment_span(float *values, size_t count, uint64_t seed) {
+    /* MiniMaxH3DiT._cond_video_rows() restarts one CPU generator per visual
+     * condition and mixes aug * z + (1 - aug) * randn(z.shape). */
+    static const float visual_cond_aug = 0.999f;
     h3_rng rng;
     h3_rng_seed(&rng, seed);
-    for (size_t index = 0; index < count; index++)
-        values[index] = 0.999f * values[index] +
-                        0.001f * h3_rng_normal(&rng);
+    h3_rng_fill_normal_blend(&rng, values, count,
+                             visual_cond_aug, 1.0f - visual_cond_aug);
 }
 
 static int h3_augment_conditions(const h3_params *params, int ref2va,
@@ -2027,9 +2053,12 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
     } else {
         if (params->first_frame) {
             keyframes[keyframe_count++] = 0;
+            /* MiniMaxH3ImageToVideo resizes the first frame with crop="disabled",
+             * i.e. a plain Lanczos stretch to the generation canvas. Only the
+             * last frame uses aspect-preserving cover crop. */
             if (!h3_ffmpeg_read_image_f32(
                     params->first_frame, render_width, render_height,
-                    H3_IMAGE_FIT_COVER, &condition_pixels[visual_count],
+                    H3_IMAGE_FIT_STRETCH, &condition_pixels[visual_count],
                     detail, sizeof(detail))) {
                 h3_set_error(ctx, "%s", detail);
                 goto cleanup;
@@ -2069,7 +2098,8 @@ h3_result *h3_generate(h3_ctx *ctx, const char *prompt,
      * the DiT directly and are seeded per request. */
     char *text_cache_key = h3_text_cache_key(
         ctx, prompt, tokenizer_path, ref2va, render_width, render_height,
-        params->first_frame, params->last_frame);
+        params->first_frame, params->last_frame, params->references,
+        params->reference_count, params->reference_image_size);
     int text_cached = text_cache_key &&
         h3_text_cache_load(ctx, text_cache_key, &text);
     if (text_cached)
@@ -2471,13 +2501,13 @@ text_encode_done:
         h3_set_error(ctx, "out of memory allocating joint H3 noise");
         goto cleanup;
     }
-    /* The released server initializes each modality from a separate generator
-     * carrying the same requested seed. */
-    h3_rng video_rng, audio_rng;
-    h3_rng_seed(&video_rng, params->seed);
-    h3_rng_seed(&audio_rng, params->seed);
-    h3_rng_fill_normal(&video_rng, video, video_count);
-    h3_rng_fill_normal(&audio_rng, audio, audio_count);
+    /* ComfyUI's prepare_noise() seeds one CPU generator and fills the nested
+     * latent's video tensor first, then its audio tensor, from that same
+     * stream. Seeding two independent generators would change composition. */
+    h3_rng noise_rng;
+    h3_rng_seed(&noise_rng, params->seed);
+    h3_rng_fill_normal(&noise_rng, video, video_count);
+    h3_rng_fill_normal(&noise_rng, audio, audio_count);
     if (!h3_dit_denoise_euler_preview(
             dit, video, audio, params->denoise_reuse,
             h3_dit_progress_bridge, &progress,

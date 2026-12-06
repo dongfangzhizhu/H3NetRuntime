@@ -91,9 +91,16 @@ typedef struct {
     float audio[H3_MAX_STEPS + 1];
 } h3_sigma_schedule;
 
+/* CPU-side RNG state. ComfyUI seeds torch.manual_seed(seed) and then calls
+ * torch.randn() on contiguous CPU tensors, so this mirrors at::mt19937 and
+ * ATen's vectorized normal_fill instead of the old PCG/Box-Muller stream. */
+#define H3_RNG_MT_STATE_N 624
+
 typedef struct {
-    uint64_t state;
-    uint64_t increment;
+    uint32_t state[H3_RNG_MT_STATE_N];
+    int left;
+    uint32_t next;
+    uint64_t seed;
     float spare;
     int has_spare;
 } h3_rng;
@@ -152,8 +159,13 @@ const char *h3_segment_name(h3_segment_kind kind);
 
 void h3_rng_seed(h3_rng *rng, uint64_t seed);
 uint32_t h3_rng_u32(h3_rng *rng);
+float h3_rng_uniform_f32(h3_rng *rng);
 float h3_rng_normal(h3_rng *rng);
 void h3_rng_fill_normal(h3_rng *rng, float *values, size_t count);
+/* Same stream as h3_rng_fill_normal, but blends each generated sample into an
+ * existing float buffer. Used for ComfyUI's visual condition augmentation. */
+void h3_rng_fill_normal_blend(h3_rng *rng, float *values, size_t count,
+                              float value_scale, float noise_scale);
 
 /* Resize interleaved RGB24 frames with Accelerate/vImage high-quality
  * resampling. The caller owns *output. Identity geometry still returns an
